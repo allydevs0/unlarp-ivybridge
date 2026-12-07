@@ -15278,6 +15278,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
+        // Keep DWM from replacing the game window with a "(Not Responding)"
+        // ghost window during brief shader compilation or world-load stalls.
+        windows::Win32::UI::WindowsAndMessaging::DisableProcessWindowsGhosting();
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
