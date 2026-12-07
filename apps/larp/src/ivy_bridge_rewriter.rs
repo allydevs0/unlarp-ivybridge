@@ -322,7 +322,8 @@ pub(crate) unsafe fn rewrite_sections(
                 } => {
                     let tramp_va = slabs.emit_trampoline(|buf, start_rip| {
                         let mut cur_rip = start_rip;
-                        for step in &insns {
+                        let mut ends_control_flow = false;
+                        for (idx, step) in insns.iter().enumerate() {
                             if let Some(in_place) = is_unsupported(step, cpu)
                                 .then(|| try_in_place_avx1(step))
                                 .flatten()
@@ -331,10 +332,23 @@ pub(crate) unsafe fn rewrite_sections(
                             } else if is_unsupported(step, cpu) {
                                 emit_translated_ins(buf, &mut cur_rip, step)?;
                             } else {
-                                emit_relocated_ins(buf, &mut cur_rip, step, 0)?;
+                                let widened = widen_branch_for_trampoline(step)?;
+                                emit_relocated_ins(buf, &mut cur_rip, &widened, 0)?;
+                                if idx + 1 == insns.len()
+                                    && matches!(
+                                        widened.flow_control(),
+                                        FlowControl::Return | FlowControl::UnconditionalBranch
+                                    )
+                                {
+                                    ends_control_flow = true;
+                                }
                             }
                         }
-                        emit_jmp_abs(buf, &mut cur_rip, return_va)
+                        if ends_control_flow {
+                            Ok(())
+                        } else {
+                            emit_jmp_abs(buf, &mut cur_rip, return_va)
+                        }
                     })?;
 
                     let after_jmp = patch_va + 5;
@@ -524,23 +538,91 @@ impl SlabPool {
     }
 }
 
+fn widen_jcc_rel32(code: Code) -> Option<Code> {
+    Some(match code {
+        Code::Jo_rel8_64 => Code::Jo_rel32_64,
+        Code::Jno_rel8_64 => Code::Jno_rel32_64,
+        Code::Jb_rel8_64 => Code::Jb_rel32_64,
+        Code::Jae_rel8_64 => Code::Jae_rel32_64,
+        Code::Je_rel8_64 => Code::Je_rel32_64,
+        Code::Jne_rel8_64 => Code::Jne_rel32_64,
+        Code::Jbe_rel8_64 => Code::Jbe_rel32_64,
+        Code::Ja_rel8_64 => Code::Ja_rel32_64,
+        Code::Js_rel8_64 => Code::Js_rel32_64,
+        Code::Jns_rel8_64 => Code::Jns_rel32_64,
+        Code::Jp_rel8_64 => Code::Jp_rel32_64,
+        Code::Jnp_rel8_64 => Code::Jnp_rel32_64,
+        Code::Jl_rel8_64 => Code::Jl_rel32_64,
+        Code::Jge_rel8_64 => Code::Jge_rel32_64,
+        Code::Jle_rel8_64 => Code::Jle_rel32_64,
+        Code::Jg_rel8_64 => Code::Jg_rel32_64,
+        _ => return None,
+    })
+}
+
+fn widen_branch_for_trampoline(ins: &Instruction) -> Result<Instruction> {
+    let wide = if ins.code() == Code::Jmp_rel8_64 {
+        Some(Code::Jmp_rel32_64)
+    } else {
+        widen_jcc_rel32(ins.code())
+    };
+    if let Some(code) = wide {
+        Instruction::with_branch(code, ins.near_branch_target())
+            .map_err(|e| anyhow::anyhow!("widen_branch {code:?}: {e:?}"))
+    } else {
+        Ok(*ins)
+    }
+}
+
+fn can_fuse_branch_or_call(ins: &Instruction) -> bool {
+    match ins.flow_control() {
+        FlowControl::Next => true,
+        FlowControl::Return => matches!(ins.code(), Code::Retnq | Code::Retnq_imm16),
+        FlowControl::Call => matches!(ins.code(), Code::Call_rel32_64 | Code::Call_rm64),
+        FlowControl::UnconditionalBranch => {
+            matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
+        }
+        FlowControl::ConditionalBranch => {
+            widen_jcc_rel32(ins.code()).is_some()
+                || matches!(
+                    ins.code(),
+                    Code::Jo_rel32_64
+                        | Code::Jno_rel32_64
+                        | Code::Jb_rel32_64
+                        | Code::Jae_rel32_64
+                        | Code::Je_rel32_64
+                        | Code::Jne_rel32_64
+                        | Code::Jbe_rel32_64
+                        | Code::Ja_rel32_64
+                        | Code::Js_rel32_64
+                        | Code::Jns_rel32_64
+                        | Code::Jp_rel32_64
+                        | Code::Jnp_rel32_64
+                        | Code::Jl_rel32_64
+                        | Code::Jge_rel32_64
+                        | Code::Jle_rel32_64
+                        | Code::Jg_rel32_64
+                )
+        }
+        _ => false,
+    }
+}
+
 fn can_fuse_neighbor(ins: &Instruction, cpu: &CpuSupport) -> bool {
-    if ins.flow_control() != FlowControl::Next
-        || matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2)
-        || ins.is_vsib()
-    {
+    if matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2) || ins.is_vsib() {
         return false;
     }
     if is_unsupported(ins, cpu) {
-        try_in_place_avx1(ins).is_some() || can_translate(ins)
+        ins.flow_control() == FlowControl::Next
+            && (try_in_place_avx1(ins).is_some() || can_translate(ins))
     } else {
-        true
+        can_fuse_branch_or_call(ins)
     }
 }
 
 fn can_fuse_backward_neighbor(ins: &Instruction, cpu: &CpuSupport) -> bool {
     if ins.flow_control() != FlowControl::Next
-        || matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Nop)
+        || matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2)
         || ins.is_vsib()
     {
         return false;
@@ -3324,7 +3406,8 @@ mod tests {
                     let start_rip = cur_slab_rip;
                     let mut buf = Vec::with_capacity(96);
                     let mut cur = start_rip;
-                    for step in &pair {
+                    let mut ends_control_flow = false;
+                    for (idx, step) in pair.iter().enumerate() {
                         if is_unsupported(step, &IVY_CPU) {
                             if let Some(rep) = try_in_place_avx1(step) {
                                 emit_relocated_ins(&mut buf, &mut cur, &rep, 0).expect("emit in_place in tramp");
@@ -3332,10 +3415,21 @@ mod tests {
                                 emit_translated_ins(&mut buf, &mut cur, step).expect("emit translated");
                             }
                         } else {
-                            emit_relocated_ins(&mut buf, &mut cur, step, 0).expect("emit relocated neighbor");
+                            let widened = widen_branch_for_trampoline(step).expect("widen neighbor");
+                            emit_relocated_ins(&mut buf, &mut cur, &widened, 0).expect("emit relocated neighbor");
+                            if idx + 1 == pair.len()
+                                && matches!(
+                                    widened.flow_control(),
+                                    FlowControl::Return | FlowControl::UnconditionalBranch
+                                )
+                            {
+                                ends_control_flow = true;
+                            }
                         }
                     }
-                    emit_jmp_abs(&mut buf, &mut cur, return_va).expect("emit jmp back");
+                    if !ends_control_flow {
+                        emit_jmp_abs(&mut buf, &mut cur, return_va).expect("emit jmp back");
+                    }
                     let mut redec = Decoder::with_ip(64, &buf, start_rip, DecoderOptions::NONE);
                     while redec.can_decode() {
                         let c = redec.decode();

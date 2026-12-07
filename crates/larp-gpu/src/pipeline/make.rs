@@ -1120,19 +1120,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    if on_demand_pipelines() {
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-        tracing::info!("pipelines: on-demand mode active, skipping preload queue and menu input hold");
-        progress();
-        return;
+    let on_demand = on_demand_pipelines();
+    if on_demand {
+        tracing::info!(
+            "pipelines: on-demand mode active, skipping menu input hold and queuing only compute + previously drawn pipelines"
+        );
+    } else {
+        HOLD.store(true, Ordering::Relaxed);
     }
-    HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut priority_queued, mut variants, mut without_shader] = [0u64; 4];
+        let [mut queued, mut priority_queued, mut variants, mut without_shader, mut skipped_on_demand] = [0u64; 5];
         let mut deferred: Vec<Arc<Pending>> = Vec::new();
         super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1154,6 +1155,8 @@ fn listed() {
                     queue(&shared(Pending::quad_of(&p)));
                     variants += 1;
                 }
+            } else if on_demand {
+                skipped_on_demand += 1;
             } else {
                 deferred.push(p);
             }
@@ -1167,9 +1170,10 @@ fn listed() {
             }
         }
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + without_shader + skipped_on_demand,
             queued,
             priority_queued,
+            skipped_on_demand,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
