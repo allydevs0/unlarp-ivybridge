@@ -347,17 +347,28 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    static EMULATED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
+            let n = EMULATED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(100_000) {
+                let rip = unsafe { (*(*info).ContextRecord).Rip };
+                tracing::info!(hits = n, rip = format_args!("{rip:#x}"), "console_insn emulated");
+            }
             return r;
         }
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        let n = EMULATED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(100_000) {
+            let rip = unsafe { (*(*info).ContextRecord).Rip };
+            tracing::info!(hits = n, rip = format_args!("{rip:#x}"), "amd_only emulated");
+        }
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

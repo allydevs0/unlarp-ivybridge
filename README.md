@@ -1,3 +1,11 @@
+# unlarp-ivybridge (Static Pre-Haswell / Ivy Bridge Fork of larp)
+
+> **What is `unlarp-ivybridge`?** A fork of [larp](https://github.com/gamingwithhomie/larp) with a **load-time static binary translator** (`AVX2`, `FMA3`, `BMI1`, `BMI2`, `LZCNT`, `TZCNT`, `MOVBE` → AVX1/SSE/GPR) so Xbox Series / Zen 2 titles can run natively on **pre-Haswell Intel CPUs (such as Core i5-3570K Ivy Bridge)** without Intel SDE.
+>
+> 📖 **Full technical changelog & architecture:** see **[IVY_BRIDGE.md](IVY_BRIDGE.md)**.
+
+---
+
 # larp (Community Enhanced Fork)
 
 [![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)

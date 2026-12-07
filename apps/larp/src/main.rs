@@ -12,6 +12,8 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod ivy_bridge;
+mod ivy_bridge_rewriter;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -30,9 +32,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "larp",
+    name = "unlarp-ivybridge",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on pre-Haswell CPUs (Ivy Bridge)"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).

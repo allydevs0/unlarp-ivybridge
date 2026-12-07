@@ -1,6 +1,6 @@
 [package]
-name = "larp"
-description = "Command-line front end: inspect, census, convert, run."
+name = "unlarp-ivybridge"
+description = "Static Ivy Bridge translator and Xbox Series compatibility runner."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

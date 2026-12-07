@@ -261,6 +261,33 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    {
+        unsafe extern "C" fn on_oom_handler(regs: *mut larp_loader::callhook::Regs) {
+            let (rcx, rdx, r8) = unsafe { ((*regs).rcx, (*regs).rdx, (*regs).r8) };
+            let vtbl = if rcx != 0 { unsafe { *(rcx as *const usize) } } else { 0 };
+            tracing::error!(
+                allocator = format_args!("{rcx:#x}"),
+                vtable = format_args!("{vtbl:#x}"),
+                size = rdx,
+                size_mb = rdx / (1024 * 1024),
+                align = r8,
+                "TITLE ALLOCATOR OOM HANDLER CALLED (0x2219620)"
+            );
+        }
+        const PROLOGUE: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
+        if let Err(e) = unsafe { larp_loader::callhook::hook_entry(image.base() + 0x221_9620, PROLOGUE, on_oom_handler) } {
+            tracing::warn!("diag oom hook failed: {e}");
+        }
+    }
+    // Rewrite any CPU instructions the host lacks (`LZCNT`, `AVX2`, `BMI1/2`, `FMA`)
+    // across the executable and every loaded title DLL before title code executes.
+    // SAFETY: mapped images, all hooks placed, no title thread started yet.
+    unsafe {
+        crate::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            crate::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -526,6 +553,8 @@ impl LateDlls {
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
+                    // SAFETY: newly mapped and bound DLL; not yet attached (`DllMain`).
+                    unsafe { crate::ivy_bridge::install_image(name, dll)? };
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

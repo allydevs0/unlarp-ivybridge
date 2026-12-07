@@ -206,27 +206,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "larp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "iced-x86",
- "larp-core",
- "larp-game",
- "larp-hle",
- "larp-loader",
- "larp-pe",
- "larp-shader",
- "larp-tracy",
- "memchr",
- "tracing",
- "walkdir",
- "windows-sys",
-]
-
-[[package]]
 name = "larp-core"
 version = "0.1.0"
 dependencies = [
@@ -653,6 +632,27 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unlarp-ivybridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "iced-x86",
+ "larp-core",
+ "larp-game",
+ "larp-hle",
+ "larp-loader",
+ "larp-pe",
+ "larp-shader",
+ "larp-tracy",
+ "memchr",
+ "tracing",
+ "walkdir",
+ "windows-sys",
+]
 
 [[package]]
 name = "utf8parse"
