@@ -24,10 +24,11 @@ set "LARP_RESOLUTION=720p"
 set "LARP_PIPELINE_HOLD_PRIORITY=normal"
 set "LARP_ON_DEMAND_PIPELINES=1"
 set "LARP_PIPELINE_WAIT_MS=8"
+set "LARP_KEEP_DRAWN_PIPELINES=0"
 
 cd /d "%~dp0"
 echo Executando unlarp-ivybridge (modo leve sob demanda): %BUILD_EXE%
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-x --stream-budget 2000 -- -skipToIIS
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-x --stream-budget 1500 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause
