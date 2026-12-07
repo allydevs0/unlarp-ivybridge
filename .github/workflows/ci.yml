@@ -5,6 +5,7 @@ on:
     branches: [main, amd-test, linux-test]
   pull_request:
     branches: [main, amd-test, linux-test]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -76,13 +77,22 @@ jobs:
         run: cargo check --workspace --features diagnostics
 
       - name: Build release binary
-        run: cargo build --release -p larp
+        run: cargo build --release -p unlarp-ivybridge
+
+      - name: Upload release binary artifact (main / manual)
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unlarp-ivybridge-windows-x64
+          path: target/release/unlarp-ivybridge.exe
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Upload PR test binary (7-day artifact)
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: target/release/larp.exe
+          name: unlarp-ivybridge-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/unlarp-ivybridge.exe
           retention-days: 7
           if-no-files-found: error
