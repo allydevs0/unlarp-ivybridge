@@ -1092,7 +1092,8 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut priority_queued, mut variants, mut without_shader] = [0u64; 4];
+        let mut deferred: Vec<Arc<Pending>> = Vec::new();
         super::created::visit_list(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1104,16 +1105,31 @@ fn listed() {
                 return;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            let is_priority = p.computes() || drawn_before(p.key());
+            if is_priority {
+                queue(&p);
+                queued += 1;
+                priority_queued += 1;
+                if p.graphics.is_some() && with_variant.contains(p.key()) {
+                    queue(&shared(Pending::quad_of(&p)));
+                    variants += 1;
+                }
+            } else {
+                deferred.push(p);
+            }
+        });
+        for p in deferred {
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        });
+        }
         tracing::info!(
             listed = queued + without_shader,
             queued,
+            priority_queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,

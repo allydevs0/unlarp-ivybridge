@@ -45,7 +45,8 @@ Instead of relying on dynamic JIT emulators like Intel SDE, `unlarp-ivybridge` r
 - [`Cargo.toml`](Cargo.toml) & `Cargo.lock`: Enabled `iced-x86` `"encoder"` feature for trampoline code generation.
 - [`apps/larp/Cargo.toml`](apps/larp/Cargo.toml) & [`apps/larp/src/main.rs`](apps/larp/src/main.rs): Renamed package and CLI/executable to `unlarp-ivybridge`.
 - [`apps/larp/src/run.rs`](apps/larp/src/run.rs): Runs `ivy_bridge::install_image` across the main executable, startup title DLLs, and dynamically loaded DLLs (`LateDlls::load`) before execution begins; also adds an OOM diagnostic entry hook (`0x2219620`).
-- [`run-diag.bat`](run-diag.bat): Helper launcher pointing to `target\release\unlarp-ivybridge.exe`.
+- [`crates/larp-gpu/src/pipeline/make.rs`](crates/larp-gpu/src/pipeline/make.rs): Prioritizes compute pipelines and previously drawn graphics pipelines (`drawn-pipelines.txt`) ahead of bulk warmup pipelines during initial `listed()` queueing to minimize first-use hitches and dropped draws.
+- [`run-diag.bat`](run-diag.bat) & [`preload-pipelines.bat`](preload-pipelines.bat): Helper launchers configured for 720p, `LARP_PIPELINE_HOLD_PRIORITY=normal`, and dedicated offline cache warmup (`LARP_PRELOAD=1`, `LARP_PRELOAD_THREADS=4`).
 
 ---
 

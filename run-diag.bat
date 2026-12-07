@@ -22,6 +22,7 @@ set "LARP_TRAINER=1"
 set "LARP_LOG=info,larp_loader=debug,larp_hle=debug,larp_gpu=debug"
 set "LARP_STACKS=5,15"
 set "LARP_RESOLUTION=720p"
+set "LARP_PIPELINE_HOLD_PRIORITY=normal"
 
 cd /d "%~dp0"
 echo Executando build release direto (Series X + 720p): %BUILD_EXE%
