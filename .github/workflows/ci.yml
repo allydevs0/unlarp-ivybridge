@@ -79,12 +79,17 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p unlarp-ivybridge
 
-      - name: Upload release binary artifact (main / manual)
+      - name: Assemble release package
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: ./packaging/assemble-release.ps1
+
+      - name: Upload release package artifact (main / manual)
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: unlarp-ivybridge-windows-x64
-          path: target/release/unlarp-ivybridge.exe
+          name: unlarp-ivybridge-windows-nvidia
+          path: dist/unlarp-ivybridge-windows-nvidia.zip
           retention-days: 30
           if-no-files-found: error
 
