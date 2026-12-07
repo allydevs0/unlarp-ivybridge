@@ -29,6 +29,11 @@ fn detect_cpu_features() -> CpuSupport {
         } else {
             std::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 }
         };
+        let ext8 = if max_ext >= 0x8000_0008 {
+            std::arch::x86_64::__cpuid(0x8000_0008)
+        } else {
+            std::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 }
+        };
         CpuSupport {
             lzcnt: (ext1.ecx & (1 << 5)) != 0,
             avx2: (leaf7.ebx & (1 << 5)) != 0,
@@ -36,11 +41,22 @@ fn detect_cpu_features() -> CpuSupport {
             bmi2: (leaf7.ebx & (1 << 8)) != 0,
             fma: (leaf1.ecx & (1 << 12)) != 0,
             movbe: (leaf1.ecx & (1 << 22)) != 0,
+            clwb: (leaf7.ebx & (1 << 24)) != 0,
+            clzero: (ext8.ebx & 1) != 0,
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        CpuSupport { lzcnt: true, avx2: true, bmi1: true, bmi2: true, fma: true, movbe: true }
+        CpuSupport {
+            lzcnt: true,
+            avx2: true,
+            bmi1: true,
+            bmi2: true,
+            fma: true,
+            movbe: true,
+            clwb: true,
+            clzero: true,
+        }
     }
 }
 
@@ -55,6 +71,8 @@ pub fn host_support() -> CpuSupport {
             bmi2 = cpu.bmi2,
             fma = cpu.fma,
             movbe = cpu.movbe,
+            clwb = cpu.clwb,
+            clzero = cpu.clzero,
             "host CPU instruction support"
         );
         cpu
@@ -75,10 +93,11 @@ pub unsafe fn install_image(name: &str, image: &LoadedImage) -> Result<()> {
     // SAFETY: caller guarantees mapped image before any thread runs inside it.
     let stats = unsafe { rewrite_image(name, image, &cpu)? };
     println!(
-        "ivy-bridge     {name}: {} translated ({} in-place, {} trampolines, {} traps, {} KiB slab in {} ms)",
+        "ivy-bridge     {name}: {} translated ({} in-place, {} trampolines, {} short-islands, {} traps, {} KiB slab in {} ms)",
         stats.total_unsup,
         stats.in_place,
         stats.trampolines,
+        stats.short_islands,
         stats.ud2_traps,
         stats.slab_bytes_used >> 10,
         stats.elapsed_ms

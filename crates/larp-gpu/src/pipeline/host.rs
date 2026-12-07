@@ -626,6 +626,17 @@ fn with_rect_fallback<T>(
     }
 }
 
+/// Whether the host GPU supports D3D12 Raytracing Tier 1.1 (inline ray queries).
+/// Cached once so Tier 1.0 cards (e.g. GTX 1660 SUPER) skip impossible RT compute
+/// pipeline creations before touching D3D12 root signatures or driver PSO compiles.
+fn host_has_rt_tier_1_1(device: &ID3D12Device) -> bool {
+    static TIER_1_1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TIER_1_1.get_or_init(|| {
+        crate::host::raytracing_tier(device).unwrap_or(0)
+            >= windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER_1_1.0
+    })
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -707,6 +718,16 @@ impl HostPipeline {
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
+            if t.root_srvs
+                .iter()
+                .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                && !host_has_rt_tier_1_1(&host.device)
+            {
+                return refuse(
+                    "shader uses inline ray queries (device below ray-tracing tier 1.1)",
+                    shaders,
+                );
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,

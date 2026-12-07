@@ -23,11 +23,20 @@ pub struct CpuSupport {
     pub bmi2: bool,
     pub fma: bool,
     pub movbe: bool,
+    pub clwb: bool,
+    pub clzero: bool,
 }
 
 impl CpuSupport {
     pub fn all_supported(&self) -> bool {
-        self.lzcnt && self.avx2 && self.bmi1 && self.bmi2 && self.fma && self.movbe
+        self.lzcnt
+            && self.avx2
+            && self.bmi1
+            && self.bmi2
+            && self.fma
+            && self.movbe
+            && self.clwb
+            && self.clzero
     }
 }
 
@@ -38,6 +47,7 @@ pub struct RewriteStats {
     pub trampolines: usize,
     pub fused_forward: usize,
     pub fused_backward: usize,
+    pub short_islands: usize,
     pub ud2_traps: usize,
     pub slab_bytes_used: usize,
     pub slabs_allocated: usize,
@@ -49,6 +59,12 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
         return true;
     }
     if !cpu.bmi1 && ins.mnemonic() == Mnemonic::Tzcnt {
+        return true;
+    }
+    if !cpu.clwb && ins.mnemonic() == Mnemonic::Clwb {
+        return true;
+    }
+    if !cpu.clzero && ins.mnemonic() == Mnemonic::Clzero {
         return true;
     }
     ins.cpuid_features().iter().any(|&f| match f {
@@ -149,6 +165,13 @@ pub(crate) unsafe fn rewrite_sections(
             return_va: u64,
             insns: Vec<Instruction>,
         },
+        ShortIsland {
+            patch_va: u64,
+            patch_len: usize,
+            cave_va: u64,
+            return_va: u64,
+            ins: Instruction,
+        },
         Ud2Trap { ins: Instruction },
     }
 
@@ -159,6 +182,9 @@ pub(crate) unsafe fn rewrite_sections(
     for sec in &decoded_secs {
         let mut items = Vec::new();
         let insns = &sec.insns;
+        // SAFETY: mapped executable section bytes within `image`.
+        let sec_bytes = unsafe { std::slice::from_raw_parts(sec.va as *const u8, sec.len) };
+        let mut claimed_caves: HashSet<u64> = HashSet::new();
         // Track whether instruction `i` was already consumed (by in-place edit or forward fusion).
         let mut consumed = vec![false; insns.len()];
 
@@ -170,6 +196,18 @@ pub(crate) unsafe fn rewrite_sections(
                 continue;
             }
             stats.total_unsup += 1;
+
+            // `clwb` is a persistent-memory cache-line write-back hint: pure NOP on PC.
+            if ins.mnemonic() == Mnemonic::Clwb {
+                consumed[i] = true;
+                stats.in_place += 1;
+                items.push(PlanItem::InPlace {
+                    va: ins.ip(),
+                    bytes: vec![0x90u8; ins.len()],
+                });
+                i += 1;
+                continue;
+            }
 
             // Check if 1:1 AVX1 in-place substitution exists and fits in `ins.len()`.
             if let Some(in_place) = try_in_place_avx1(ins) {
@@ -263,6 +301,32 @@ pub(crate) unsafe fn rewrite_sections(
                 }
             }
 
+            // Short-jump island: 2-byte `jmp rel8` to a 5-byte `0xCC` inter-function
+            // alignment cave within ±127 bytes, which then `jmp rel32`s to `CodeSlab`.
+            if can_translate(ins)
+                && ins.len() >= 2
+                && let Some(cave_va) = find_cc_cave(
+                    sec.va as u64,
+                    sec_bytes,
+                    ins.ip(),
+                    &branch_targets,
+                    &mut claimed_caves,
+                )
+            {
+                consumed[i] = true;
+                stats.trampolines += 1;
+                stats.short_islands += 1;
+                items.push(PlanItem::ShortIsland {
+                    patch_va: ins.ip(),
+                    patch_len: ins.len(),
+                    cave_va,
+                    return_va: ins.next_ip(),
+                    ins: *ins,
+                });
+                i += 1;
+                continue;
+            }
+
             // Fallback: 2-byte `ud2` + `nop`s handled by VEH (`ud2_traps`).
             if !can_translate(ins) {
                 *unhandled_mnemonics
@@ -304,6 +368,41 @@ pub(crate) unsafe fn rewrite_sections(
         for item in items {
             match item {
                 PlanItem::InPlace { va, bytes } => patches.push(Patch::Bytes { va, bytes }),
+                PlanItem::ShortIsland {
+                    patch_va,
+                    patch_len,
+                    cave_va,
+                    return_va,
+                    ins,
+                } => {
+                    let tramp_va = slabs.emit_trampoline(|buf, start_rip| {
+                        let mut cur_rip = start_rip;
+                        emit_translated_ins(buf, &mut cur_rip, &ins)?;
+                        emit_jmp_abs(buf, &mut cur_rip, return_va)
+                    })?;
+
+                    let rel8 = i8::try_from(cave_va as i64 - (patch_va + 2) as i64).with_context(
+                        || format!("short island out of rel8 range: patch={patch_va:#x} cave={cave_va:#x}"),
+                    )?;
+                    let mut short_bytes = vec![0x90u8; patch_len];
+                    short_bytes[0] = 0xEB;
+                    short_bytes[1] = rel8 as u8;
+                    patches.push(Patch::Bytes {
+                        va: patch_va,
+                        bytes: short_bytes,
+                    });
+
+                    let rel32 = i32::try_from(tramp_va as i64 - (cave_va + 5) as i64).with_context(
+                        || format!("short island cave out of rel32 range: cave={cave_va:#x} tramp={tramp_va:#x}"),
+                    )?;
+                    let mut cave_bytes = [0u8; 5];
+                    cave_bytes[0] = 0xE9;
+                    cave_bytes[1..5].copy_from_slice(&rel32.to_le_bytes());
+                    patches.push(Patch::Bytes {
+                        va: cave_va,
+                        bytes: cave_bytes.to_vec(),
+                    });
+                }
                 PlanItem::Ud2Trap { ins } => {
                     trap_entries.push(ins);
                     let mut bytes = vec![0x90u8; ins.len()];
@@ -711,11 +810,13 @@ fn can_translate(ins: &Instruction) -> bool {
         || is_fma(ins)
         || is_bmi_or_zcnt(ins)
         || is_avx2_int_or_permute(ins)
-        || ins.mnemonic() == Mnemonic::Movbe
+        || matches!(ins.mnemonic(), Mnemonic::Movbe | Mnemonic::Clzero)
 }
 
 fn emit_translated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
-    if ins.mnemonic() == Mnemonic::Movbe {
+    if ins.mnemonic() == Mnemonic::Clzero {
+        emit_clzero(buf, cur_rip, ins)
+    } else if ins.mnemonic() == Mnemonic::Movbe {
         emit_movbe(buf, cur_rip, ins)
     } else if is_broadcast(ins) {
         emit_broadcast(buf, cur_rip, ins)
@@ -732,6 +833,49 @@ fn emit_translated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) 
             ins.mnemonic()
         )
     }
+}
+
+/// Finds a 5-byte `0xCC` inter-function alignment padding cave within `rel8`
+/// reach of `patch_va + 2`. Requires the byte immediately preceding the cave
+/// to also be `0xCC` so single-byte `int3` assertion traps are never touched.
+fn find_cc_cave(
+    sec_va: u64,
+    sec_bytes: &[u8],
+    patch_va: u64,
+    branch_targets: &HashSet<u64>,
+    claimed_caves: &mut HashSet<u64>,
+) -> Option<u64> {
+    if sec_bytes.len() < 6 {
+        return None;
+    }
+    let after_short = patch_va.checked_add(2)?;
+    let min_va = after_short.saturating_sub(128).max(sec_va + 1);
+    let max_va = after_short
+        .saturating_add(127)
+        .min(sec_va + sec_bytes.len() as u64 - 5);
+    if min_va > max_va {
+        return None;
+    }
+    for cave_va in min_va..=max_va {
+        let off = (cave_va - sec_va) as usize;
+        if sec_bytes[off - 1] != 0xCC {
+            continue;
+        }
+        if sec_bytes[off..off + 5] != [0xCC; 5] {
+            continue;
+        }
+        if (0..5u64).any(|k| {
+            let a = cave_va + k;
+            branch_targets.contains(&a) || claimed_caves.contains(&a)
+        }) {
+            continue;
+        }
+        for k in 0..5u64 {
+            claimed_caves.insert(cave_va + k);
+        }
+        return Some(cave_va);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -919,6 +1063,59 @@ fn emit_lea_rsp(buf: &mut Vec<u8>, cur_rip: &mut u64, delta: i64) -> Result<()> 
         Register::RSP,
         mem_base_disp(Register::RSP, delta)
     );
+    Ok(())
+}
+
+/// Exact static translation of AMD Zen 2 `clzero` (zeroes the 64-byte cache
+/// line containing `[rax]` / `[eax]`, aligned down to 64 bytes), preserving
+/// all registers and `RFLAGS` using pure AVX1.
+fn emit_clzero(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    emit0(buf, cur_rip, Code::Pushfq)?;
+    emit!(buf, cur_rip, Code::Push_r64, Register::RAX);
+    emit_lea_rsp(buf, cur_rip, -32)?;
+    emit!(
+        buf,
+        cur_rip,
+        Code::VEX_Vmovups_ymmm256_ymm,
+        mem_base_disp(Register::RSP, 0),
+        Register::YMM0
+    );
+    if ins.code() == Code::Clzerod {
+        emit!(buf, cur_rip, Code::Mov_r32_rm32, Register::EAX, Register::EAX);
+    }
+    emit!(buf, cur_rip, Code::And_rm64_imm8, Register::RAX, -64i32);
+    emit!(
+        buf,
+        cur_rip,
+        Code::VEX_Vxorps_xmm_xmm_xmmm128,
+        Register::XMM0,
+        Register::XMM0,
+        Register::XMM0
+    );
+    emit!(
+        buf,
+        cur_rip,
+        Code::VEX_Vmovups_ymmm256_ymm,
+        mem_base_disp(Register::RAX, 0),
+        Register::YMM0
+    );
+    emit!(
+        buf,
+        cur_rip,
+        Code::VEX_Vmovups_ymmm256_ymm,
+        mem_base_disp(Register::RAX, 32),
+        Register::YMM0
+    );
+    emit!(
+        buf,
+        cur_rip,
+        Code::VEX_Vmovups_ymm_ymmm256,
+        Register::YMM0,
+        mem_base_disp(Register::RSP, 0)
+    );
+    emit_lea_rsp(buf, cur_rip, 32)?;
+    emit!(buf, cur_rip, Code::Pop_r64, Register::RAX);
+    emit0(buf, cur_rip, Code::Popfq)?;
     Ok(())
 }
 
@@ -2731,7 +2928,36 @@ mod tests {
         bmi2: false,
         fma: false,
         movbe: false,
+        clwb: false,
+        clzero: false,
     };
+
+    #[test]
+    fn native_exec_clzero_preserves_regs_and_flags() {
+        #[repr(align(64))]
+        struct Buf([u8; 192]);
+        let mut data = Buf([0xAAu8; 192]);
+        // Point into the middle of the second 64-byte cache line (+17 bytes)
+        let target_ptr = unsafe { data.0.as_mut_ptr().add(64 + 17) as u64 };
+        let clzero_ins = Instruction::with(Code::Clzeroq);
+        let ret_rax = unsafe {
+            run_jit(
+                |buf, rip| {
+                    emit!(buf, rip, Code::Mov_r64_rm64, Register::RAX, Register::RCX);
+                    emit_clzero(buf, rip, &clzero_ins)?;
+                    emit0(buf, rip, Code::Retnq)
+                },
+                |code| {
+                    let f: extern "C" fn(u64) -> u64 = std::mem::transmute(code);
+                    f(target_ptr)
+                },
+            )
+        };
+        assert_eq!(ret_rax, target_ptr, "clzero must preserve RAX");
+        assert!(data.0[0..64].iter().all(|&b| b == 0xAA), "preceding line untouched");
+        assert!(data.0[64..128].iter().all(|&b| b == 0x00), "target 64-byte line zeroed");
+        assert!(data.0[128..192].iter().all(|&b| b == 0xAA), "following line untouched");
+    }
 
     fn assemble(base_ip: u64, build: impl FnOnce(&mut Vec<u8>, &mut u64) -> Result<()>) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -3346,6 +3572,12 @@ mod tests {
                         continue;
                     }
                     total += 1;
+                    if ins.mnemonic() == Mnemonic::Clwb {
+                        consumed[i] = true;
+                        in_place += 1;
+                        i += 1;
+                        continue;
+                    }
                     if let Some(rep) = try_in_place_avx1(ins)
                         && let Some(bytes) = encode_fits(&rep, ins.ip(), ins.len())
                     {
