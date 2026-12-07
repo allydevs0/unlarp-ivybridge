@@ -11,6 +11,11 @@ pub(super) struct TestDir(pub(super) std::path::PathBuf);
 
 impl TestDir {
     pub(super) fn new() -> Self {
+        // The clock alone is not enough: two tests that start on other
+        // threads in the same tick got one folder and wrote the same files.
+        // The count makes each name this process's own.
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -18,7 +23,7 @@ impl TestDir {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!(
-                "shader-catalog-test-{}-{nonce}",
+                "shader-catalog-test-{}-{nonce}-{seq}",
                 std::process::id()
             ));
         std::fs::create_dir_all(&path).unwrap();
@@ -28,10 +33,41 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        for file in [FILE, SHADERS_FILE, QUADS_FILE] {
+        for file in [FILE, SHADERS_FILE, QUADS_FILE, DRAWN_FILE] {
             let _ = std::fs::remove_file(self.0.join(file));
         }
         let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// Two tests here make a `TestDir` and run on threads of their own: each
+/// has to get its own folder, also when both start in the same clock tick.
+#[test]
+fn test_dirs_made_at_once_on_many_threads_are_all_different() {
+    const THREADS: usize = 16;
+    for _ in 0..50 {
+        let start = std::sync::Barrier::new(THREADS);
+        let paths: Vec<std::path::PathBuf> = std::thread::scope(|s| {
+            let made: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let dir = TestDir::new();
+                        let path = dir.0.clone();
+                        std::mem::forget(dir);
+                        path
+                    })
+                })
+                .collect();
+            made.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        for path in &unique {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        assert_eq!(unique.len(), paths.len(), "two test folders got one name");
     }
 }
 
@@ -136,8 +172,8 @@ fn catalog_shares_registered_shader_payloads() {
         assert_eq!(listed.len(), CONTAINER_COUNT);
         for (recipe, owner) in listed.iter().zip(&live) {
             assert_eq!(
-                recipe.shaders.as_slice(),
-                &[("compute", owner.hash.clone())]
+                recipe.shaders(),
+                &[("compute", u64::from_str_radix(&owner.hash, 16).unwrap())]
             );
         }
         let payload = CONTAINER_COUNT * CONTAINER_SIZE;
@@ -197,16 +233,17 @@ fn catalog_shares_registered_shader_payloads() {
     for shader in [&first[0], &first[1], &second[1]] {
         assert_eq!(counts.get(&shader.hash), Some(&1));
     }
-    let (listed, _) = parse(&std::fs::read(recipes_path).unwrap());
+    let recipes_bytes = std::fs::read(recipes_path).unwrap();
+    let (listed, _) = parse(&recipes_bytes);
     for shaders in [&first, &second] {
         let stages: Vec<_> = shaders
             .iter()
-            .map(|shader| (shader.stage, shader.hash.clone()))
+            .map(|shader| (shader.stage, u64::from_str_radix(&shader.hash, 16).unwrap()))
             .collect();
         assert_eq!(
             listed
                 .iter()
-                .filter(|recipe| recipe.shaders == stages)
+                .filter(|recipe| recipe.shaders() == stages.as_slice())
                 .count(),
             1
         );

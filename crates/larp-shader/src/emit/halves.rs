@@ -15,8 +15,56 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use super::{Fields, Inst, Lower, Operand, Reg, Role, RootType, Source};
-use crate::ir::Value;
+use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
+use crate::ir::{Program, Value};
+
+pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Value) -> bool {
+    let mut used = false;
+    let mut seen = HashSet::from([value]);
+    let mut todo = vec![value];
+    while let Some(value) = todo.pop() {
+        if let Some(phis) = readers.phis.get(&value) {
+            for &phi_val in phis {
+                if seen.insert(phi_val) {
+                    todo.push(phi_val);
+                }
+            }
+        }
+        if let Some(sites) = readers.insts.get(&value) {
+            let mut prev = None;
+            for &(b, idx) in sites {
+                if prev == Some((b, idx)) {
+                    continue;
+                }
+                prev = Some((b, idx));
+                let i = &p.blocks[b].insts[idx];
+                let operands = crate::ir::operand_reads(p, i);
+                if !i.reads.iter().any(|r| r.1 == value && operands.contains(&r.0)) {
+                    continue;
+                }
+                used = true;
+                let Fields::Valu(v) = &i.fields else {
+                    return false;
+                };
+                match i.name() {
+                    "v_cvt_f32_f16" => {}
+                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                        let whole = v.src.iter().enumerate().any(|(k, op)| {
+                            matches!(*op, Operand::Vector { reg, .. }
+                                if i.reads.iter().any(|r| r.1 == value && r.0 == Reg::V(reg) && operands.contains(&r.0)))
+                                && v.opsel_hi >> k & 1 == 0
+                        });
+                        if whole {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    used
+}
 
 impl<'a> Lower<'a> {
     /// The table descriptor `src` is, as (root parameter, dword in the
@@ -43,52 +91,7 @@ impl<'a> Lower<'a> {
     /// it leaves alone); a phi carries the value on, and its own uses
     /// count. False without a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
-        let p = self.x.p;
-        let mut used = false;
-        let mut seen = HashSet::from([value]);
-        let mut todo = vec![value];
-        while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
-                    }
-                }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
-                        continue;
-                    }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
-                                    && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-        }
-        used
+        read_only_as_halves_with(self.x.p, self.readers, value)
     }
 
     /// Whether `inst` is a format load of whole dwords (not d16) whose
@@ -178,5 +181,118 @@ impl<'a> Lower<'a> {
     pub(super) fn half_place(&self, src: &Source, inst: &Inst) -> Option<(u8, u32)> {
         self.table_place(src)
             .filter(|p| self.halves_only.contains(p) && self.moves_halves(inst))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::computed_with_readers;
+
+    fn old_read_only_as_halves(p: &Program, value: Value) -> bool {
+        let (mut used, mut seen, mut todo) = (false, HashSet::from([value]), vec![value]);
+        while let Some(value) = todo.pop() {
+            for b in &p.blocks {
+                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
+                    if seen.insert(phi.value) { todo.push(phi.value); }
+                }
+                for i in &b.insts {
+                    if !i.reads.iter().any(|r| r.1 == value) { continue; }
+                    let ops = crate::ir::operand_reads(p, i);
+                    let regs: Vec<Reg> = i.reads.iter().filter(|r| r.1 == value && ops.contains(&r.0)).map(|r| r.0).collect();
+                    if regs.is_empty() { continue; }
+                    used = true;
+                    let Fields::Valu(v) = &i.fields else { return false };
+                    match i.name() {
+                        "v_cvt_f32_f16" => {}
+                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                            if v.src.iter().enumerate().any(|(k, op)| {
+                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg))) && v.opsel_hi >> k & 1 == 0
+                            }) { return false; }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        used
+    }
+
+    fn old_computed_with(p: &Program, v: Value, depth: u32) -> bool {
+        p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            if !i.reads.iter().any(|r| r.1 == v) { return false; }
+            let name = i.name();
+            let moves = matches!(name, "s_mov_b32" | "s_mov_b64" | "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" | "v_writelane_b32" | "v_cndmask_b32");
+            match &i.fields {
+                Fields::Sop { .. } | Fields::Valu(_) if moves => depth > 0 && i.writes.iter().any(|w| old_computed_with(p, w.1, depth - 1)),
+                Fields::Sop { .. } | Fields::Valu(_) => !(name.starts_with("v_cmp") || name.starts_with("s_cmp")),
+                _ => false,
+            }
+        })
+    }
+
+    fn synthetic_program(groups: usize) -> Program {
+        let mut words = Vec::with_capacity(groups * 6 + 1);
+        for g in 0..groups {
+            let r = ((g * 3) % 28) as u32;
+            let vr = 256 + r;
+            // Group of 6 insts: (mov -> cvt_f32_f16 [half=true]), (mov -> add_f32 [comp=true]), (mov -> cmp_eq_u32 [comp=false])
+            words.push((0x3F << 25) | (r << 17) | (0x01 << 9));                  // v_mov_b32 v[r], s0
+            words.push((0x3F << 25) | ((r + 1) << 17) | (0x0B << 9) | vr);       // v_cvt_f32_f16 v[r+1], v[r]
+            words.push((0x3F << 25) | (r << 17) | (0x01 << 9) | 1);              // v_mov_b32 v[r], s1
+            words.push((0x03 << 25) | ((r + 2) << 17) | (r << 9) | vr);          // v_add_f32 v[r+2], v[r], v[r]
+            words.push((0x3F << 25) | (r << 17) | (0x01 << 9) | 2);              // v_mov_b32 v[r], s2
+            words.push((0x3E << 25) | (0x82 << 17) | (r << 9) | vr);             // v_cmp_eq_u32 v[r], v[r]
+        }
+        words.push(0xBF81_0000);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 64).expect("build synthetic IR")
+    }
+
+    #[test]
+    fn readers_indexed_halves_and_computed_with_match_full_scan() {
+        let p = synthetic_program(24);
+        let readers = Readers::from_program(&p);
+        let (mut ht, mut hf, mut ct, mut cf) = (false, false, false, false);
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            for &(_, v) in &inst.writes {
+                let (oh, nh) = (old_read_only_as_halves(&p, v), read_only_as_halves_with(&p, &readers, v));
+                assert_eq!(nh, oh);
+                ht |= nh; hf |= !nh;
+                let (oc, nc) = (old_computed_with(&p, v, 6), computed_with_readers(&p, &readers, v, 6));
+                assert_eq!(nc, oc);
+                ct |= nc; cf |= !nc;
+            }
+        }
+        assert!(ht && hf && ct && cf);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_readers_indexed_halves_and_computed_with() {
+        use std::time::Instant;
+        let p = synthetic_program(340); // 2,040 instructions
+        let readers = Readers::from_program(&p);
+        let vals: Vec<Value> = p.blocks[0].insts.iter().filter_map(|i| i.writes.first().map(|w| w.1)).take(256).collect();
+        let (t0, mut c0) = (Instant::now(), 0usize);
+        for &v in &vals { c0 += usize::from(old_read_only_as_halves(&p, v)); }
+        let old_h = t0.elapsed();
+        let (t1, mut c1) = (Instant::now(), 0usize);
+        for &v in &vals { c1 += usize::from(read_only_as_halves_with(&p, &readers, v)); }
+        let new_h = t1.elapsed();
+        assert_eq!(c0, c1);
+        let (t2, mut d0) = (Instant::now(), 0usize);
+        for &v in &vals { d0 += usize::from(old_computed_with(&p, v, 6)); }
+        let old_c = t2.elapsed();
+        let (t3, mut d1) = (Instant::now(), 0usize);
+        for &v in &vals { d1 += usize::from(computed_with_readers(&p, &readers, v, 6)); }
+        let new_c = t3.elapsed();
+        assert_eq!(d0, d1);
+        eprintln!(
+            "read_only_as_halves (2040 insts x {}): old={:.2} ms -> new={:.2} ms ({:.1}x)\n\
+             computed_with d=6 (2040 insts x {}): old={:.2} ms -> new={:.2} ms ({:.1}x)",
+            vals.len(), old_h.as_secs_f64() * 1e3, new_h.as_secs_f64() * 1e3, old_h.as_secs_f64() / new_h.as_secs_f64(),
+            vals.len(), old_c.as_secs_f64() * 1e3, new_c.as_secs_f64() * 1e3, old_c.as_secs_f64() / new_c.as_secs_f64(),
+        );
     }
 }

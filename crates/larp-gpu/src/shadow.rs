@@ -136,6 +136,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -741,20 +743,40 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+        return;
+    }
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let mut dropped = if pool.len() > 8 {
+            pool.drain(8..).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            let next = total.saturating_add(pool[i].capacity());
+            if next <= SNAPSHOT_POOL_KEPT {
+                total = next;
+                i += 1;
+            } else {
+                dropped.push(pool.remove(i));
+            }
+        }
+        dropped
+    };
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1957,6 +1979,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -1992,7 +2015,9 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
@@ -2001,6 +2026,17 @@ impl Shadow {
                 crate::poolheap::refused();
             }
             buffer
+        });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -2013,6 +2049,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4918,6 +4955,32 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Single buffer > 64 MiB must be refused, not kept.
+        give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        for _ in 0..3 {
+            give_back(Vec::with_capacity(30 << 20));
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Reuse pops a matching buffer.
+        let reused = pooled(20 << 20);
+        assert!(reused.capacity() >= (20 << 20));
+        assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        drop(reused);
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

@@ -2,6 +2,18 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
+    // local-light shadows per group, two console waves). Its stripped form (deep
+    // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
+    // (driver 621.24) as 16 x 16-pixel blocks in every local-light shadow (issue #391: the
+    // "staircase" tiles); leaving the program out of the run (LARP_LEAVE_OUT) removes them,
+    // and the plain, PPPC and CBPPPC variants left out change nothing in the same scene.
+    // As the console runs it, with each thread carrying two console lanes, the wave-wide
+    // values (the first lane's tile word at 0x70-0xfc, `s_bcnt1` of VCC at 0x2adc and 0x4cf8
+    // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
+    // whole console wave's with no exchange.
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -18,6 +30,12 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
+    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
+    // 0x7b90).
+    (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
+    (0x12b0_005a_30bc_18a9, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
@@ -135,6 +153,41 @@
     // halves' words where every thread stands. The other first-lane reads in the loops are of
     // values made of scalars (0x205c, 0x2078, 0x2114, 0x2154, 0x226c and the second copy's).
     (0xb795_3a05_b189_dfc1, Rule::WaveWideMade),
+    // CS_DeferredFallback_Fallback (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). As
+    // CS_DeferredFallbacksAlpha_SkyProbe: twice (word loop s67 = 0, 1, `s_cmp_eq_u32 s67, 2` at
+    // 0x313c; again at 0x3b30-0x3e5c, `s_cmp_eq_u32 s38, 2` at 0x3e5c) each lane loads its
+    // probe-cell word (`image_load` of a 3D mask, 0x2df8 / 0x3b30), the wave ORs them
+    // (0x2e08-0x2e50 / 0x3b40-0x3b88: `s_or_saveexec_b64 .., -1`, DPP `v_or_b32` rows,
+    // `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0) and walks the OR's bits
+    // (`s_ff1_i32_b32` 0x2e9c / 0x3bcc, `s_xor_b32` with the bit, until one is left: 0x3128 /
+    // 0x3e48) with every lane in EXEC blending each probe: no lane tests its own bit. A
+    // half-wave's OR blends the upper four rows of a tile with other probes than the lower four.
+    // The walks stand behind per-lane skips (0x2d64, 0x2d90; 0x3a9c, 0x3ac8). The other
+    // first-lane reads in the loops are of values made of scalars (0x2e74, 0x2f2c, 0x2f64). Its
+    // only end is at 0x59a0.
+    (0x40bc_5fd0_52ac_fdf4, Rule::WaveWideMade),
+    // CS_DeferredFallback_BVH and _Voxels: the same code at other offsets (BVH: ORs at 0x2e40 and
+    // 0x3b78, walks to 0x3160 / 0x3e80, word loops to 0x3174 / 0x3e94, end 0x59d8; Voxels: ORs at
+    // 0x2e48 and 0x3b80, walks to 0x3168 / 0x3e88, word loops to 0x317c / 0x3e9c, end 0x59e0).
+    (0xf8f7_1293_0c60_6707, Rule::WaveWideMade),
+    (0x294e_7cdd_91eb_d1f1, Rule::WaveWideMade),
+    // CS_Gather (8 x 8 x 1). The OR over the wave of the lanes' word masks (3D `image_load` 0x2530,
+    // OR 0x253c-0x2584) gives the words to visit (`s_ff1_i32_b32` 0x25ac to 31 - `s_flbit` 0x25a8;
+    // the word loop 0x25d0-0x2af8, `s_add_i32 s43, s43, 1`, at most 32 rounds); per word the OR of
+    // the lanes' cell words (0x25e0, 0x25ec-0x2634) is walked bit by bit (0x2658-0x2aec, until one
+    // bit is left: at most 32 rounds) with every lane in EXEC weighing each probe. The wave's
+    // minimum and maximum bin (0x4e70, 0x4ec4) bound a word loop over own bits (0x4f90-). Its only
+    // end is at 0x7380, after the last exchange (0x5068).
+    (0xb271_1644_ca55_66cc, Rule::WaveWide),
+    // CS_Gather_Reference: the same walks (word ORs at 0x23b4, cell ORs at 0x2464, bit walk to
+    // 0x2960, word loop to 0x2970); its only end is at 0x75c8.
+    (0x0903_8027_4598_5664, Rule::WaveWide),
+    // CS_ResolveVBuffer_Voxels (8 x 8 x 1). Two probe walks as CS_DeferredFallback_*: 3D cell words
+    // (0x41a0 / 0x4f18) ORed over the wave (0x41ac / 0x4f24), walked bit by bit (0x423c-0x44c8 /
+    // 0x4fbc-0x5238) with every lane in EXEC weighing each probe, in word loops of two rounds
+    // (`s_cmp_eq_u32 s51, 2` 0x44dc, `s41, 2` 0x524c). The light loop before them (OR 0x174c, eight
+    // rounds to 0x30ac) tests each lane's own bit (0x17dc-0x17e0). Its only end is at 0x655c.
+    (0xa893_b565_f109_94b2, Rule::WaveWide),
     // CS_ClusterLightsWorldSpace (4 x 4 x 4). The wave is used as 64 workers: lane n tests
     // light base + n against the bounds of the group's 4 x 4 x 4 block, built from the first
     // lane's position (0x181c-0x1824, 0x237c-0x2384); the lanes' answers are read as one
@@ -145,6 +198,9 @@
     // holds it. The block's extents (0x100, 0x258, 0x3a8, 0x18a8, 0x2408) and each light's
     // record (0x1af8-0x1f70, 0x2658-0x2ad0) are made of scalars.
     (0xd3e5_b737_ea7c_c150, Rule::WaveWideMade),
+    // CS_ClusterLightsWorldSpaceIntensityBased: the code of CS_ClusterLightsWorldSpace
+    // (d3e5b737ea7cc150), instruction for instruction at the same offsets.
+    (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
     // CS_IrradianceCache_Shade (64 x 1 x 1: one console wave per group, one lane per texel of
     // a probe's 8 x 8 map). Offsets are this program's.
     // - Volume loops (wave OR at 0xa668, 0xb410, 0xded8, 0xec08, 0x11b80, 0x12880; each inside
@@ -161,10 +217,13 @@
     //   0x92e4): each lane works only at its own bits (`v_and_b32 v66, s77, v65`,
     //   `v_cmpx_ne_u32` 0x728c-0x7290), but they stand inside the regions above.
     // On the console the wave stands at each OR as long as one lane is in it, so the OR has the
-    // whole wave's bits. Here the 42 branches around these places (0x868 ... 0x147ac) are
+    // whole wave's bits. Here the 35 branches around these places (0x868 ... 0x12804) are
     // taken by the whole console wave: both host waves vote, walk the region together (lanes
     // outside EXEC under their guard, as on the console), and exchange the OR and the loop's
-    // first-lane reads. Every loop with an exchange in it is bounded by
+    // first-lane reads. Among them the `s_cbranch_vccnz` at 0x9f4, around no OR: its region
+    // holds the first-lane read (`v_readfirstlane_b32 s18, v18`, 0xa24) of the scalar the
+    // branch at 0x5ff4 goes by (parked in v113 lane 11, back at 0x5fe4), whose region holds
+    // the branch at 0x713c. Every loop with an exchange in it is bounded by
     // its code, whatever the data: 2 or 8 rounds outside, and inside, a walk over the bits of a
     // 32-bit OR that stops when one bit is left (33 rounds at most, even for a zero). No lane
     // ends before the last exchange (the program's only ends are at 0x14df0 and 0x14e60, after
@@ -172,8 +231,9 @@
     (0xa53a_7977_fe76_2268, Rule::WaveWide),
     // CS_IrradianceCache_ShadeSecondary: the same code at other offsets (volume ORs at 0x8c20,
     // 0x99b0, 0xc478, 0xd1a8, 0xffd8, 0x10cd8; light ORs at 0x5a34, 0xa94c, 0xe0f0; loops
-    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 41
-    // branches taken by the wave. Its only end is at 0x13164.
+    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 34
+    // branches taken by the wave (0x834 ... 0x10c5c): Shade's, but for the `s_cbranch_vccnz`
+    // at 0x9f4. Its only end is at 0x13164.
     (0xbe14_e72d_8636_2031, Rule::WaveWide),
     // CS_Tiling_Generate_Opaque (64 x 1 x 1: one 8 x 8 half-resolution tile per console wave).
     // Wave-wide values:

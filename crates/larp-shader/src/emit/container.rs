@@ -332,31 +332,51 @@ pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     out
 }
 
+/// Standard RFC 1321 MD5 sine constants: `floor(|sin(i + 1)| * 2^32)`.
+const MD5_K: [u32; 64] = [
+    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+    0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+    0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+    0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+    0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+    0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+    0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+    0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+    0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+    0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+    0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+    0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+    0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+    0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+];
+
 /// The container hash D3D12 checks: MD5 whose last block carries the bit
 /// count first and `2 × bytes + 1` last instead of standard padding.
 pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     let len = data.len();
     let left = len % 64;
-    let mut tail = Vec::with_capacity(128);
-    if left < 56 {
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(60, 0);
+    let mut tail = [0u8; 128];
+    let tail_len = if left < 56 {
+        tail[..4].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[4..4 + left].copy_from_slice(&data[len - left..]);
+        tail[4 + left] = 0x80;
+        tail[60..64].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        64
     } else {
-        tail.extend(&data[len - left..]);
-        tail.push(0x80);
-        tail.resize(64, 0);
-        tail.extend(((len as u32) << 3).to_le_bytes());
-        tail.resize(124, 0);
-    }
-    tail.extend(((len as u32) << 1 | 1).to_le_bytes());
+        tail[..left].copy_from_slice(&data[len - left..]);
+        tail[left] = 0x80;
+        tail[64..68].copy_from_slice(&((len as u32) << 3).to_le_bytes());
+        tail[124..128].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
+        128
+    };
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in data[..len - left]
         .as_chunks::<64>()
         .0
         .iter()
-        .chain(tail.as_chunks::<64>().0)
+        .chain(tail[..tail_len].as_chunks::<64>().0)
     {
         md5_block(&mut state, block);
     }
@@ -367,31 +387,162 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+#[inline]
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
-    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    let x: Vec<u32> = block
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
-        let (f, g) = match i / 16 {
-            0 => ((b & c) | (!b & d), i),
-            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            2 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
-        };
-        let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-        let rotated = a
-            .wrapping_add(f)
-            .wrapping_add(k)
-            .wrapping_add(x[g])
-            .rotate_left(S[(i / 16) * 4 + i % 4]);
-        (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+    const S0: [u32; 4] = [7, 12, 17, 22];
+    const S1: [u32; 4] = [5, 9, 14, 20];
+    const S2: [u32; 4] = [4, 11, 16, 23];
+    const S3: [u32; 4] = [6, 10, 15, 21];
+
+    let mut x = [0u32; 16];
+    for (dst, chunk) in x.iter_mut().zip(block.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
     }
-    for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-        *s = s.wrapping_add(v);
+    let [mut a, mut b, mut c, mut d] = *state;
+
+    for i in 0..16 {
+        let f = (b & c) | (!b & d);
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[i])
+            .rotate_left(S0[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    for i in 16..32 {
+        let f = (d & b) | (!d & c);
+        let g = (5 * i + 1) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S1[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    for i in 32..48 {
+        let f = b ^ c ^ d;
+        let g = (3 * i + 5) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S2[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+    for i in 48..64 {
+        let f = c ^ (b | !d);
+        let g = (7 * i) & 15;
+        let r = a
+            .wrapping_add(f)
+            .wrapping_add(MD5_K[i])
+            .wrapping_add(x[g])
+            .rotate_left(S3[i & 3]);
+        (a, b, c, d) = (d, b.wrapping_add(r), b, c);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
+    fn hash_reference(data: &[u8]) -> [u8; 16] {
+        const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+        let len = data.len();
+        let left = len % 64;
+        let mut tail = Vec::with_capacity(128);
+        if left < 56 {
+            tail.extend(((len as u32) << 3).to_le_bytes());
+            tail.extend(&data[len - left..]);
+            tail.push(0x80);
+            tail.resize(60, 0);
+        } else {
+            tail.extend(&data[len - left..]);
+            tail.push(0x80);
+            tail.resize(64, 0);
+            tail.extend(((len as u32) << 3).to_le_bytes());
+            tail.resize(124, 0);
+        }
+        tail.extend(((len as u32) << 1 | 1).to_le_bytes());
+        let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for block in data[..len - left]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .chain(tail.as_chunks::<64>().0)
+        {
+            let x: Vec<u32> = block.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let [mut a, mut b, mut c, mut d] = state;
+            for i in 0..64 {
+                let (f, g) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i),
+                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+                let rotated = a
+                    .wrapping_add(f)
+                    .wrapping_add(k)
+                    .wrapping_add(x[g])
+                    .rotate_left(S[(i / 16) * 4 + i % 4]);
+                (a, b, c, d) = (d, b.wrapping_add(rotated), b, c);
+            }
+            for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+                *s = s.wrapping_add(v);
+            }
+        }
+        let mut out = [0; 16];
+        for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            o.copy_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn md5_constants_and_container_hash_are_bit_exact() {
+        for (i, &k) in MD5_K.iter().enumerate() {
+            let expected = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+            assert_eq!(k, expected, "MD5_K[{i}] mismatch");
+        }
+        // Exhaustively verify every tail-padding boundary (0..=200) plus a large blob.
+        let buf: Vec<u8> = (0..4096usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+        for len in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
+            assert_eq!(hash(&buf[..len]), hash_reference(&buf[..len]), "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_container_md5_hash() {
+        use std::time::Instant;
+        let payload: Vec<u8> = (0..(512 << 10)).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+        let iters = 100usize;
+
+        let t0 = Instant::now();
+        let mut ref_digest = [0u8; 16];
+        for _ in 0..iters {
+            ref_digest = hash_reference(&payload);
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut new_digest = [0u8; 16];
+        for _ in 0..iters {
+            new_digest = hash(&payload);
+        }
+        let new_dt = t1.elapsed();
+        assert_eq!(ref_digest, new_digest);
+        eprintln!(
+            "container::hash ({iters} x 512 KiB): old={:.2} ms -> new={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
     }
 }

@@ -123,17 +123,46 @@ struct Taken {
     by_kind: [Vec<Arc<Pooled>>; 2],
 }
 
+fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
+    for item in items.drain(..) {
+        consume(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_preserving_capacity;
+
+    #[test]
+    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
+        let mut allocators = Vec::with_capacity(8);
+        allocators.extend([1, 2, 3]);
+        let allocation = allocators.as_ptr();
+        let capacity = allocators.capacity();
+        let mut released = Vec::new();
+
+        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
+
+        assert_eq!(released, [1, 2, 3]);
+        assert!(allocators.is_empty());
+        assert_eq!(allocators.as_ptr(), allocation);
+        assert_eq!(allocators.capacity(), capacity);
+    }
+}
+
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
-                free(pooled);
-            }
+        for kind in &mut self.by_kind {
+            drain_preserving_capacity(kind, |pooled| {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    free(pooled);
+                }
+            });
         }
     }
 }
@@ -263,16 +292,15 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): host lists sent that hold no work
-/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
-/// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count).
+/// Since the last report (diagnostics): untouched host lists skipped without
+/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
+/// clear, texture state, barrier, or bottom-of-pipe write).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// A host list with no work by that measure was sent (diagnostics).
+/// An untouched host list with no work was skipped without submission (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn sent_untouched() {
+pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -283,7 +311,7 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
+        "; host lists skipped as untouched (no work or barriers) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]

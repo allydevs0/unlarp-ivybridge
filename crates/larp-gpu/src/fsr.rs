@@ -381,6 +381,15 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// What the card's time in a dispatch of `library`'s upscaler goes under
+/// (`crate::cardzones`).
+pub(crate) fn card_name(library: ffx::Library) -> &'static str {
+    match library {
+        ffx::Library::Amd => "layer: FSR upscaling",
+        ffx::Library::Ditto => "layer: DittoSR upscaling",
+    }
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -399,6 +408,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -430,6 +441,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -463,6 +475,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
@@ -487,6 +500,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

@@ -6,9 +6,82 @@
 //! instructions of `main` in block order.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+
+/// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
+/// tables that are never iterated (so output ordering never depends on hashes).
+#[derive(Default)]
+pub(super) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    pub(super) fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
+            self.add(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes(bytes[..2].try_into().expect("2 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -206,12 +279,19 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxHashMap<TypeDef, u32>,
+    /// Cached primitive type ids, populated on first insertion so `types` order
+    /// is unchanged while hot queries (`i32`, `bool`, `void`, `f32`) avoid hashing.
+    ty_void: Option<Ty>,
+    ty_i1: Option<Ty>,
+    ty_i8: Option<Ty>,
+    ty_i32: Option<Ty>,
+    ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
@@ -223,19 +303,51 @@ impl Module {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
         }
-        let t = self.types.len() as u32;
+        let t = Ty(self.types.len() as u32);
+        match def {
+            TypeDef::Void => self.ty_void = Some(t),
+            TypeDef::Int(1) => self.ty_i1 = Some(t),
+            TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Float => self.ty_f32 = Some(t),
+            _ => {}
+        }
         self.types.push(def.clone());
-        self.type_ids.insert(def, t);
-        Ty(t)
+        self.type_ids.insert(def, t.0);
+        t
     }
 
     pub fn void(&mut self) -> Ty {
+        if let Some(t) = self.ty_void {
+            return t;
+        }
         self.ty(TypeDef::Void)
     }
     pub fn int(&mut self, bits: u32) -> Ty {
+        match bits {
+            1 => {
+                if let Some(t) = self.ty_i1 {
+                    return t;
+                }
+            }
+            8 => {
+                if let Some(t) = self.ty_i8 {
+                    return t;
+                }
+            }
+            32 => {
+                if let Some(t) = self.ty_i32 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
         self.ty(TypeDef::Int(bits))
     }
     pub fn float(&mut self) -> Ty {
+        if let Some(t) = self.ty_f32 {
+            return t;
+        }
         self.ty(TypeDef::Float)
     }
     pub fn double(&mut self) -> Ty {
@@ -262,12 +374,13 @@ impl Module {
     }
 
     fn constant(&mut self, ty: Ty, c: Const) -> V {
-        if let Some(&i) = self.const_ids.get(&(ty, c.clone())) {
+        let key = (ty, c);
+        if let Some(&i) = self.const_ids.get(&key) {
             return V::Const(i);
         }
         let i = self.consts.len() as u32;
-        self.consts.push((ty, c.clone()));
-        self.const_ids.insert((ty, c), i);
+        self.consts.push(key.clone());
+        self.const_ids.insert(key, i);
         V::Const(i)
     }
 
@@ -316,11 +429,70 @@ impl Module {
         }
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
+        self.insts.iter().filter_map(move |inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            let name = self.funcs[*func as usize].name.as_str();
+            let store = name.starts_with("dx.op.bufferStore.");
+            if !store && !name.starts_with("dx.op.bufferLoad.") {
+                return None;
+            }
+            let V::Inst(handle) = *args.get(1)? else { return None };
+            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
+            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *props.get(2)? else { return None };
+            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
+            let [kind, format] = values.as_slice() else { return None };
+            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
+            let mask = if store { self.int_value(*args.last()?) } else { None };
+            Some((name, props, mask))
+        })
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    /// Looks up an already-declared `dx.op.<name>` function without allocating
+    /// a `String` or parameter `Vec<Ty>` on hit, verifying its stored signature
+    /// matches `(ret, [opcode_ty, args...])` so no type-table side effect is
+    /// ever bypassed on a mismatch.
+    pub(crate) fn existing_dx_op(
+        &self,
+        name: &str,
+        ret: Ty,
+        opcode_ty: Ty,
+        args: &[V],
+    ) -> Option<V> {
+        let mut buf = [0u8; 64];
+        let id = if 6 + name.len() <= buf.len() {
+            buf[..6].copy_from_slice(b"dx.op.");
+            buf[6..6 + name.len()].copy_from_slice(name.as_bytes());
+            let key = std::str::from_utf8(&buf[..6 + name.len()]).ok()?;
+            *self.func_ids.get(key)?
+        } else {
+            let full = format!("dx.op.{name}");
+            *self.func_ids.get(&full)?
+        };
+        let fty = self.funcs[id as usize].ty;
+        let TypeDef::Func(f_ret, ref f_params) = self.types[fty.0 as usize] else {
+            return None;
+        };
+        if f_ret != ret || f_params.len() != 1 + args.len() || f_params[0] != opcode_ty {
+            return None;
+        }
+        for (&p, &a) in f_params[1..].iter().zip(args) {
+            if p != self.type_of(a) {
+                return None;
+            }
+        }
+        Some(V::Func(id))
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -544,17 +716,23 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
-        self.split_shared_latches();
-        self.unify_latches();
+        let analysis = self.analyze();
+        let split = self.split_shared_latches(&analysis.0, &analysis.2);
+        if split {
+            let analysis = self.analyze();
+            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+        } else {
+            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+        }
     }
 
     /// A block that branches back to two loop headers (the inner loop's,
     /// and the outer's: "continue the outer loop" from inside the inner one)
     /// gets a latch block of its own for the outer loop, so each loop has
     /// one. dxil-spirv's structurizer never finished on a compute program
-    /// with such a block.
-    fn split_shared_latches(&mut self) {
-        let (rpo, _, idom) = self.analyze();
+    /// with such a block. Returns whether any latch was split.
+    fn split_shared_latches(&mut self, rpo: &[usize], idom: &[usize]) -> bool {
+        let mut changed = false;
         let dominates = |a: usize, mut b: usize| loop {
             if a == b {
                 return true;
@@ -564,7 +742,7 @@ impl Module {
             }
             b = idom[b];
         };
-        for u in rpo {
+        for &u in rpo {
             let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else { continue };
             if t == f || !dominates(t, u) || !dominates(f, u) {
                 continue;
@@ -586,7 +764,9 @@ impl Module {
             } else {
                 Term::CondBr(c, t, latch)
             });
+            changed = true;
         }
+        changed
     }
 
     /// A loop header reached by two or more back edges ("continue" from
@@ -594,8 +774,7 @@ impl Module {
     /// have (LLVM's loop-simplify). dxil-spirv's structurizer never finished
     /// on compute programs with such a header (the title's
     /// irradiance cache shading).
-    fn unify_latches(&mut self) {
-        let (rpo, preds, idom) = self.analyze();
+    fn unify_latches(&mut self, rpo: &[usize], preds: &[Vec<usize>], idom: &[usize]) {
         let dominates = |a: usize, mut b: usize| loop {
             if a == b {
                 return true;
@@ -605,7 +784,7 @@ impl Module {
             }
             b = idom[b];
         };
-        for &h in &rpo {
+        for &h in rpo {
             let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
             back.sort_unstable();
             back.dedup();
@@ -712,7 +891,16 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let est_words = self
+            .insts
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.consts.len().saturating_mul(2))
+            .saturating_add(self.mds.len().saturating_mul(4))
+            .saturating_add(256);
+        let mut w = Writer::with_capacity(est_words);
+        // Reusable scratch buffer for variable-length records across all blocks.
+        let mut r: Vec<u64> = Vec::with_capacity(16);
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
@@ -725,7 +913,8 @@ impl Module {
             (3, &[18, 21]),
             (4, &[12, 18]),
         ] {
-            let mut r = vec![id, 0xFFFF_FFFF];
+            r.clear();
+            r.extend([id, 0xFFFF_FFFF]);
             for &k in kinds {
                 r.extend([0, k]);
             }
@@ -749,18 +938,20 @@ impl Module {
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
-                    let mut r = vec![0];
+                    r.clear();
+                    r.push(0);
                     r.extend(fields.iter().map(|f| u64::from(f.0)));
                     match name {
                         Some(n) => {
-                            w.record(19, &chars(n));
+                            w.record_bytes(19, &[], n.as_bytes());
                             w.record(20, &r);
                         }
                         None => w.record(18, &r),
                     }
                 }
                 TypeDef::Func(ret, params) => {
-                    let mut r = vec![0, u64::from(ret.0)];
+                    r.clear();
+                    r.extend([0, u64::from(ret.0)]);
                     r.extend(params.iter().map(|p| u64::from(p.0)));
                     w.record(21, &r);
                 }
@@ -768,12 +959,11 @@ impl Module {
         }
         w.exit();
 
-        w.record(2, &chars("dxil-ms-dx"));
-        w.record(
+        w.record_bytes(2, &[], b"dxil-ms-dx");
+        w.record_bytes(
             3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
+            &[],
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
@@ -837,7 +1027,8 @@ impl Module {
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
-                    let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
+                    r.clear();
+                    r.extend(ids.iter().map(|&i| const_id(i)));
                     w.record(7, &r);
                 }
             }
@@ -937,20 +1128,19 @@ impl Module {
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
-                MdDef::Str(s) => w.record(1, &chars(s)),
+                MdDef::Str(s) => w.record_bytes(1, &[], s.as_bytes()),
                 MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
                 MdDef::Node(ops) => {
-                    let r: Vec<u64> = ops
-                        .iter()
-                        .map(|o| o.map_or(0, |m| u64::from(m.0) + 1))
-                        .collect();
+                    r.clear();
+                    r.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
                     w.record(3, &r);
                 }
             }
         }
         for (name, nodes) in &self.named {
-            w.record(4, &chars(name));
-            let r: Vec<u64> = nodes.iter().map(|m| u64::from(m.0)).collect();
+            w.record_bytes(4, &[], name.as_bytes());
+            r.clear();
+            r.extend(nodes.iter().map(|m| u64::from(m.0)));
             w.record(10, &r);
         }
         w.exit();
@@ -975,26 +1165,20 @@ impl Module {
         .into_iter()
         .enumerate()
         {
-            let mut r = vec![id as u64];
-            r.extend(chars(kind));
-            w.record(6, &r);
+            w.record_bytes(6, &[id as u64], kind.as_bytes());
         }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
         let names = self.globals.iter().map(|g| &g.name);
         for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            let mut r = vec![i as u64];
-            r.extend(chars(name));
-            w.record(1, &r);
+            w.record_bytes(1, &[i as u64], name.as_bytes());
         }
         w.exit();
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
-        // The operands of variable-length records, reused across them.
-        let mut r: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -1135,10 +1319,6 @@ fn successors(term: Option<Term>) -> Succs {
     }
 }
 
-fn chars(s: &str) -> Vec<u64> {
-    s.bytes().map(u64::from).collect()
-}
-
 /// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.
 fn signed(v: i64) -> u64 {
     if v >= 0 {
@@ -1159,25 +1339,41 @@ struct Writer {
 }
 
 impl Writer {
+    fn with_capacity(words: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(words),
+            cur: 0,
+            bits: 0,
+            stack: Vec::with_capacity(4),
+        }
+    }
+
+    #[inline]
     fn width(&self) -> u32 {
         self.stack.last().map_or(2, |b| b.0)
     }
 
+    #[inline]
     fn emit(&mut self, v: u64, width: u32) {
-        debug_assert!(width == 64 || v >> width == 0);
+        debug_assert!(width <= 32 && (width == 64 || v >> width == 0));
         self.cur |= v << self.bits;
         self.bits += width;
-        while self.bits >= 32 {
+        if self.bits >= 32 {
             self.words.push(self.cur as u32);
             self.cur >>= 32;
             self.bits -= 32;
         }
     }
 
+    #[inline]
     fn vbr(&mut self, mut v: u64, width: u32) {
         let hi = 1u64 << (width - 1);
+        if v < hi {
+            self.emit(v, width);
+            return;
+        }
         while v >= hi {
-            self.emit(v & (hi - 1) | hi, width);
+            self.emit((v & (hi - 1)) | hi, width);
             v >>= width - 1;
         }
         self.emit(v, width);
@@ -1223,8 +1419,106 @@ impl Writer {
         }
     }
 
+    /// An unabbreviated record with `prefix` operands followed by raw bytes
+    /// encoded as VBR6 operands (bit-exact with `chars()` without allocating).
+    fn record_bytes(&mut self, code: u64, prefix: &[u64], bytes: &[u8]) {
+        self.emit(3, self.width());
+        self.vbr(code, 6);
+        self.vbr((prefix.len() + bytes.len()) as u64, 6);
+        for &o in prefix {
+            self.vbr(o, 6);
+        }
+        for &b in bytes {
+            self.vbr(u64::from(b), 6);
+        }
+    }
+
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_record_bytes_and_finish_match_reference() {
+        let payloads: &[(&[u64], &[u8])] = &[
+            (&[], b""),
+            (&[], b"dxil-ms-dx"),
+            (&[0], b"dbg"),
+            (&[42, 999], b"dx.op.rawBufferLoad.i32"),
+            (
+                &[],
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+            ),
+        ];
+        for &(prefix, bytes) in payloads {
+            let mut w_new = Writer::with_capacity(16);
+            w_new.enter(MODULE_BLOCK, 3);
+            w_new.record_bytes(6, prefix, bytes);
+            w_new.exit();
+            let got = w_new.finish();
+
+            let mut w_ref = Writer::default();
+            w_ref.enter(MODULE_BLOCK, 3);
+            let mut ops = prefix.to_vec();
+            ops.extend(bytes.iter().map(|&b| u64::from(b)));
+            w_ref.record(6, &ops);
+            w_ref.exit();
+            w_ref.align();
+            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn primitive_type_cache_preserves_insertion_order_and_single_latches() {
+        let mut m = Module::default();
+        let f = m.float();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let void = m.void();
+        assert_eq!(m.types, vec![TypeDef::Float, TypeDef::Int(32), TypeDef::Int(1), TypeDef::Int(8), TypeDef::Void]);
+        assert_eq!(m.float(), f);
+        assert_eq!(m.int(32), i32t);
+        assert_eq!(m.int(1), i1t);
+        assert_eq!(m.int(8), i8t);
+        assert_eq!(m.void(), void);
+
+        // Nested loop with shared latch (triggers split_shared_latches + unify_latches).
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let outer = m.new_block();
+        let inner = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let p_outer = m.phi(outer, i32t);
+        let p_inner = m.phi(inner, i32t);
+        let next = m.bin(latch, Bin::Add, p_inner, one);
+        let c1 = m.cmp(latch, pred::IULT, next, one);
+        let c2 = m.cmp(outer, pred::EQ, p_outer, zero);
+        m.terminate(entry, Term::Br(outer));
+        m.terminate(outer, Term::CondBr(c2, inner, exit));
+        m.terminate(inner, Term::Br(latch));
+        m.terminate(latch, Term::CondBr(c1, inner, outer));
+        m.terminate(exit, Term::Ret);
+        m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
+        m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
+
+        m.single_latches();
+        let bytes = m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
 }

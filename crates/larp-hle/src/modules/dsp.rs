@@ -10,14 +10,20 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution with a 2048-point radix-2 FFT.
-//! Unsupported stream kinds, channel counts, or block sizes output silence.
+//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
+//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
+//! channel counts, or block sizes output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+
+mod convolution;
+mod fft;
+
+use convolution::ConvolutionState;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -32,211 +38,6 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
-const FFT_SIZE: usize = 2048;
-const HALF_BINS: usize = 1024;
-const FFT_LOG2: u32 = 11;
-const IR_SENTINEL: u32 = 0xFFFF_ACE1;
-const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
-
-#[derive(Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
-        acc.re += self.re * rhs.re - self.im * rhs.im;
-        acc.im += self.re * rhs.im + self.im * rhs.re;
-    }
-}
-
-struct FftPlan {
-    bit_rev: [u16; FFT_SIZE],
-    fwd_twiddles: Vec<Complex>,
-    inv_twiddles: Vec<Complex>,
-}
-
-static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
-
-fn fft_plan() -> &'static FftPlan {
-    FFT_PLAN.get_or_init(|| {
-        let mut bit_rev = [0u16; FFT_SIZE];
-        let shift = u16::BITS - FFT_LOG2;
-        for i in 0..FFT_SIZE {
-            bit_rev[i] = (i as u16).reverse_bits() >> shift;
-        }
-        let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        for stage in 0..FFT_LOG2 {
-            let half = 1usize << stage;
-            let len = (half << 1) as f64;
-            for k in 0..half {
-                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
-                let (sin, cos) = angle.sin_cos();
-                fwd_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: -sin as f32,
-                });
-                inv_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: sin as f32,
-                });
-            }
-        }
-        FftPlan {
-            bit_rev,
-            fwd_twiddles,
-            inv_twiddles,
-        }
-    })
-}
-
-/// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
-fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
-    let plan = fft_plan();
-    for i in 0..FFT_SIZE {
-        let j = plan.bit_rev[i] as usize;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-    let twiddles_all = if inverse {
-        &plan.inv_twiddles
-    } else {
-        &plan.fwd_twiddles
-    };
-    for stage in 0..FFT_LOG2 {
-        let half = 1usize << stage;
-        let step = half << 1;
-        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
-        for block_start in (0..FFT_SIZE).step_by(step) {
-            for k in 0..half {
-                let i0 = block_start + k;
-                let i1 = i0 + half;
-                let t = buf[i1].mul(twiddles[k]);
-                let u = buf[i0];
-                buf[i0] = Complex {
-                    re: u.re + t.re,
-                    im: u.im + t.im,
-                };
-                buf[i1] = Complex {
-                    re: u.re - t.re,
-                    im: u.im - t.im,
-                };
-            }
-        }
-    }
-}
-
-struct ConvolutionState {
-    ir_partitions: Vec<Complex>,
-    num_partitions: usize,
-    ring: Vec<Complex>,
-    ring_head: usize,
-    fft_buf: Box<[Complex; FFT_SIZE]>,
-}
-
-impl ConvolutionState {
-    /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
-    fn from_desc(desc: &StreamDesc) -> Option<Self> {
-        let (kind, frames, channels, ir_floats, ir) =
-            (desc.kind, desc.frames, desc.channels, desc.ir_floats, desc.ir);
-        if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
-            return None;
-        }
-        let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
-        if num_partitions == 0 {
-            return None;
-        }
-        // SAFETY: `ir` is non-null and the title provides at least `ir_floats` f32 values.
-        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
-        if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
-            num_partitions -= 1;
-        }
-        if num_partitions == 0 {
-            return None;
-        }
-        let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
-        for p in 0..num_partitions {
-            let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            for b in 0..HALF_BINS {
-                ir_partitions.push(Complex {
-                    re: part[2 * b],
-                    im: part[2 * b + 1],
-                });
-            }
-        }
-        Some(Self {
-            ir_partitions,
-            num_partitions,
-            ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
-            ring_head: 0,
-            fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
-        })
-    }
-
-    fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        for i in 0..BLOCK_SIZE {
-            self.fft_buf[i] = Complex {
-                re: input[i],
-                im: 0.0,
-            };
-        }
-        self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
-
-        fft(&mut self.fft_buf, false);
-
-        let head_offset = self.ring_head * HALF_BINS;
-        self.ring[head_offset..head_offset + HALF_BINS]
-            .copy_from_slice(&self.fft_buf[..HALF_BINS]);
-
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
-            }
-        }
-
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
-
-        self.fft_buf[HALF_BINS] = Complex::ZERO;
-        for b in 1..HALF_BINS {
-            self.fft_buf[FFT_SIZE - b] = self.fft_buf[b].conj();
-        }
-
-        fft(&mut self.fft_buf, true);
-
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for i in 0..BLOCK_SIZE {
-            let gain = gain_start + gain_step * (i as f32);
-            output[i] = self.fft_buf[BLOCK_SIZE + i].re * IFFT_SCALE * gain;
-        }
-    }
-}
 
 pub struct Dsp {
     max_streams: u32,
@@ -466,109 +267,25 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
+    StreamDesc {
+        kind,
+        options: 0,
+        frames,
+        channels,
+        ir_floats: ir.len() as u32,
+        ir: if ir.is_empty() {
+            std::ptr::null()
+        } else {
+            ir.as_ptr()
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
-
-    fn make_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
-        StreamDesc {
-            kind,
-            options: 0,
-            frames,
-            channels,
-            ir_floats: ir.len() as u32,
-            ir: if ir.is_empty() {
-                std::ptr::null()
-            } else {
-                ir.as_ptr()
-            },
-        }
-    }
-
-    #[test]
-    fn convolution_bin_scale_and_gain_ramp() {
-        let mut ir = vec![0.0f32; FFT_SIZE];
-        ir[2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("mono 1024 convolution");
-
-        let mut input = vec![0.0f32; BLOCK_SIZE];
-        input[0] = 1.0;
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-
-        conv.process(&input, &mut output, [0.25, 0.75]);
-
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
-                    * IFFT_SCALE
-                    * gain;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "sample {i}: got {sample}, expected {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn ir_sentinel_skips_final_partition() {
-        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
-        ir[FFT_SIZE] = f32::from_bits(IR_SENTINEL);
-        ir[FFT_SIZE + 2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("1 valid partition remains");
-        assert_eq!(conv.num_partitions, 1);
-
-        let mut impulse = vec![0.0f32; BLOCK_SIZE];
-        impulse[0] = 1.0;
-        let zeros = vec![0.0f32; BLOCK_SIZE];
-        let mut output = vec![1.0f32; BLOCK_SIZE];
-
-        conv.process(&impulse, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        let mut only_sentinel = vec![0.0f32; FFT_SIZE];
-        only_sentinel[0] = f32::from_bits(IR_SENTINEL);
-        let empty_desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &only_sentinel);
-        assert!(ConvolutionState::from_desc(&empty_desc).is_none());
-    }
-
-    #[test]
-    fn spectrum_ring_delays_by_partition() {
-        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
-        ir[FFT_SIZE + 2 * 4] = 1.0;
-
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("2-partition convolution");
-
-        let mut impulse = vec![0.0f32; BLOCK_SIZE];
-        impulse[0] = 1.0;
-        let zeros = vec![0.0f32; BLOCK_SIZE];
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-
-        conv.process(&impulse, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "delayed sample {i}: got {sample}, expected {expected}"
-            );
-        }
-
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        assert!(output.iter().all(|&s| s.abs() < 1e-6));
-    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {
@@ -585,20 +302,22 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!dsp.is_null());
 
-        for (kind, channels) in [(CONVOLUTION, 2), (2, 1)] {
-            let desc = make_desc(kind, BLOCK_SIZE as u32, channels, &[]);
+        let dummy_ir = vec![1.0f32; FFT_SIZE];
+        for (kind, frames, channels, ir) in [
+            (CONVOLUTION, BLOCK_SIZE as u32, 2, &[][..]),
+            (CONVOLUTION, 0x200, 1, dummy_ir.as_slice()),
+            (2, BLOCK_SIZE as u32, 1, &[][..]),
+        ] {
+            let desc = test_desc(kind, frames, channels, ir);
             let mut status_ptr = std::ptr::null();
             let mut stream = std::ptr::null_mut();
-            assert_eq!(
-                XDspActivate(dsp, &desc, &mut status_ptr, &mut stream),
-                S_OK
-            );
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
             assert!(!status_ptr.is_null());
             assert!(!stream.is_null());
 
-            let samples = BLOCK_SIZE * channels as usize;
+            let samples = (frames * channels) as usize;
             let input = vec![1.0f32; samples];
-            let mut output = vec![1.0f32; samples];
+            let mut output = vec![1.0f32; samples + 16];
             let cmd = Command {
                 gains: [1.0, 1.0],
                 input: input.as_ptr(),
@@ -608,7 +327,8 @@ mod tests {
             let mut ticket = 0u32;
             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
             assert_eq!(ticket, 1);
-            assert!(output.iter().all(|&s| s == 0.0));
+            assert!(output[..samples].iter().all(|&s| s == 0.0));
+            assert!(output[samples..].iter().all(|&s| s == 1.0));
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };
@@ -620,5 +340,95 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn active_mono_convolution_runs_through_submit_command() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                4,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        let cmd = Command {
+            gains: [0.25, 0.75],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0u32;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+
+        // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
+        let status = unsafe { &*status_ptr };
+        assert_eq!(
+            (status.submitted, status.completed, status.result),
+            (1, 1, S_OK)
+        );
+
+        for (i, &sample) in output.iter().enumerate() {
+            let n = (BLOCK_SIZE + i) as f32;
+            let gain = 0.25 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
+            let expected = 2.0
+                * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos()
+                * IFFT_SCALE
+                * gain;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "sample {i}: {sample} vs {expected}"
+            );
+        }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+}
+
+/// Sizes and offsets matching GDK `xdspaudio.h`.
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_console() {
+        assert_layout!(StreamDesc, 28, {
+            kind: 0,
+            options: 4,
+            frames: 8,
+            channels: 12,
+            ir_floats: 16,
+            ir: 20,
+        });
+        assert_layout!(Status, 16, {
+            submitted: 0,
+            completed: 4,
+            reserved: 8,
+            result: 12,
+        });
+        assert_layout!(Command, 32, {
+            gains: 0,
+            input: 8,
+            output: 16,
+            reserved: 24,
+        });
     }
 }

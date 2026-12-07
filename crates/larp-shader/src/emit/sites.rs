@@ -1042,7 +1042,7 @@ fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> Result<Range
             return Err("body: J before C in one block".into());
         }
     } else {
-        let mut work: Vec<usize> = p.blocks[c.0].exit.successors();
+        let mut work: Vec<usize> = p.blocks[c.0].exit.successors().to_vec();
         while let Some(b) = work.pop() {
             if b == c.0 {
                 return Err("body: a way back to C inside the body".into());

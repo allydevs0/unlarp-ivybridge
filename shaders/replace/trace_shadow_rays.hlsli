@@ -48,6 +48,13 @@ float4 table_cbv(uint e, uint row)
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
+// Whether view heap slot `slot` (a light record's) shows a host ray-tracing structure: one of the title's
+// slots whose shift is the structure mark (larp_shader::emit::SHIFT_STRUCTURE), which the layer writes with
+// the slot's structure view and only then. Any other slot is not traced (the ray misses): a texture, buffer
+// or null view read as a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node
+// address and page-faulted or hung the GPU at the world's first frames.
+static const uint SHIFT_STRUCTURE = 0x80u;
+bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }

@@ -9,6 +9,11 @@
 //!   triggers (gas / brake), Shift / Ctrl lean (left stick up / down), and
 //!   the mouse's left / right buttons are the right / left shoulders.
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
+//! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
+//!   bound by the Classic PC controls profile, unbound by default): in the
+//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
+//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
 //!   auto-center update is hooked; while the player is in a vehicle the
@@ -195,7 +200,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
-    if !driving && !hook_auto_center && !weapon_read {
+    let flight_keys = mouse::flight_keys_wanted();
+    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -267,7 +273,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };

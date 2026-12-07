@@ -197,7 +197,11 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   (`RaytracingAccelerationStructure s = ResourceDescriptorHeap[i]`). A title slot holding a structure view shows
   the host top level at that view's address there, or the empty top level while there is none
   (`crates/larp-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
-  Index only slots the title wrote with a structure view: any other slot holds another kind of view.
+  Index only slots the title wrote with a structure view: any other slot holds another kind of view. An index
+  read from memory can name any slot, so test it first with `shows_structure` (`trace_shadow_rays.hlsli`): the
+  slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
+  A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
+  hang at the world's first frames).
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in

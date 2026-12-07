@@ -12,7 +12,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, save, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -42,6 +42,47 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Upper bound on post-close / post-rebind input swallowing: long enough for
+/// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
+/// not leak into the title and open the map), yet short enough that a genuinely
+/// stuck key or button cannot permanently lock out input devices (#1254).
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Tracks every digital input held when closing the F10 menu (or finishing a
+/// key rebind) so held keys/buttons are swallowed until released or
+/// [`SWALLOW_MAX`] elapses. Analog stick/trigger drift or unrelated inputs
+/// pressed after close cannot hold input blocked (#1254).
+#[derive(Clone, Debug)]
+pub(crate) struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        Self {
+            actions,
+            pad_buttons,
+            vks: raw_vks.to_vec(),
+            deadline: now + SWALLOW_MAX,
+        }
+    }
+
+    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (held & self.actions) != 0
+            || (pad_buttons & self.pad_buttons) != 0
+            || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+
+    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        self.any_held(held, pad_buttons, raw_vks)
+    }
+}
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -114,14 +155,22 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
-    /// Ignore navigation keys until all keys are released after a rebind finishes.
-    rebind_swallow: bool,
+    /// Ignore navigation keys until the bound key is released after a rebind finishes.
+    rebind_swallow: Option<Swallow>,
+    /// After the import's file dialog closed: `(started, until)` — the menu and
+    /// title get no input until every key has been up for `DIALOG_RELEASE`,
+    /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
+    dialog_release: Option<(Instant, Instant)>,
     /// What was held at the last poll.
     held: u32,
+    /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
+    last_pad_buttons: u32,
+    /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
+    last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
+    swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -215,15 +264,24 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style: the way to the new look.
+    // The first page ends with the menu's style (the way to the new look) and
+    // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.push(STYLE_ROW);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
+/// The settings export and import, rows of the classic panel after the style.
+const EXPORT_ROW: usize = usize::MAX - 1;
+const IMPORT_ROW: usize = usize::MAX - 2;
+
+/// Whether a row of a page is one of these and no option.
+fn special(o: usize) -> bool {
+    o >= IMPORT_ROW
+}
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -251,20 +309,90 @@ fn nearest_sens_idx(sens: f32) -> usize {
         .map_or(4, |(i, _)| i)
 }
 
-/// Legacy signature kept for callers/tests without raw key list.
-#[allow(dead_code)]
-pub fn input(held: u32, anything: bool) -> bool {
-    input_with_keys(held, anything, &[])
+/// How long every key must be up after the import's file dialog closed.
+const DIALOG_RELEASE: Duration = Duration::from_millis(300);
+
+/// One poll while the menu waits for the keys to come up after the file
+/// dialog: the deadline to keep waiting for, or `None` when it is over. A key
+/// down (the dialog's Enter, Esc, a click) puts the deadline off again.
+fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    if anything {
+        Some(now + DIALOG_RELEASE)
+    } else if now >= until {
+        None
+    } else {
+        Some(until)
+    }
 }
 
-/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
-/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
+/// Bounded variant of [`release_step`]: caps the post-dialog wait at
+/// `started + SWALLOW_MAX` so a stuck key cannot wedge input indefinitely.
+fn release_step_bounded(started: Instant, until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    let cap = started + SWALLOW_MAX;
+    if now >= cap {
+        return None;
+    }
+    release_step(until.min(cap), now, anything).map(|next| next.min(cap))
+}
+
+/// Advances the post-close swallow state when the menu is closed.
+/// Returns `(block_title, expired_while_held)` and clears `swallow` once
+/// released or past [`SWALLOW_MAX`].
+fn post_close_step(
+    swallow: &mut Option<Swallow>,
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    now: Instant,
+) -> (bool, bool) {
+    let Some(sw) = swallow.as_ref() else {
+        return (false, false);
+    };
+    if sw.active(held, pad_buttons, raw_vks, now) {
+        return (true, false);
+    }
+    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
+    *swallow = None;
+    (false, expired_while_held)
+}
+
+/// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
+/// (OR of digital button bitmasks across connected pads, excluding analog
+/// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    let now = Instant::now();
+    s.menu.last_pad_buttons = pad_buttons;
+    s.menu.last_vks.clear();
+    s.menu.last_vks.extend_from_slice(raw_vks);
+    // The settings import's file dialog ran on a thread of its own: take its
+    // result, and give the title and the menu nothing while it is open.
+    if let Some(result) = share::take_picked() {
+        let note = share::finish_pick(s, result);
+        s.menu.note = Some(note);
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        if s.menu.open {
+            show(s);
+        }
+        return true;
+    }
+    if share::picking() {
+        s.menu.held = held;
+        return true;
+    }
+    if let Some((started, until)) = s.menu.dialog_release {
+        let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
+        s.menu.dialog_release = release_step_bounded(started, until, now, dialog_held).map(|next| (started, next));
+        // The wait can end by the cap with a key still down: remember it as
+        // held, so the next poll does not take it for a fresh press.
+        s.menu.held = held;
+        return true;
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -293,7 +421,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
-            s.menu.rebind_swallow = true;
+            s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
@@ -339,14 +467,16 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
-    if s.menu.open && s.menu.rebind_swallow {
-        if !anything {
-            s.menu.rebind_swallow = false;
-            s.menu.held = 0;
+    if s.menu.open
+        && let Some(ref sw) = s.menu.rebind_swallow
+    {
+        if !sw.active(held, pad_buttons, raw_vks, now) {
+            s.menu.rebind_swallow = None;
+            s.menu.held = held;
         } else {
             s.menu.held = held;
+            return true;
         }
-        return true;
     }
 
     let pressed = held & !s.menu.held;
@@ -366,19 +496,24 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
+        let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
+        if expired_while_held && let Some((actions, sw_pad)) = snapshot {
+            tracing::warn!(
+                actions = held & actions,
+                pad_buttons = pad_buttons & sw_pad,
+                "settings menu: post-close input swallow expired after {} ms with closing input still held",
+                SWALLOW_MAX.as_millis()
+            );
         }
-        s.menu.swallow = false;
-        return false;
+        return block;
     }
-    let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -407,11 +542,17 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
+    s.menu.rebind_swallow = None;
+    s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &s.menu.last_vks,
+        Instant::now(),
+    ));
     overlay::hide();
 }
 
@@ -444,7 +585,15 @@ fn act_on(s: &mut State, act: u32) {
         switch_style(s);
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
+    if o == EXPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::export(s));
+        return;
+    }
+    if o == IMPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -466,7 +615,7 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
-    } else if act & CONFIRM != 0 && o != STYLE_ROW {
+    } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -485,8 +634,9 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
-        | ControlRow::KeyboardDriving => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
+        | ControlRow::KeyboardDriving
+        | ControlRow::ResetDefaults => 2,
+        ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -508,7 +658,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
-        ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
+        ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
 }
@@ -540,8 +690,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard PC".to_owned(),
-            2 => "Standard FPS".to_owned(),
+            1 => "Classic PC".to_owned(),
             _ => "cancel".to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
@@ -635,13 +784,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to Standard PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
-            2 => mouse::reset_standard_fps().map(|p| {
-                format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                    "Reset all controls to Classic PC defaults ({}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -770,16 +913,6 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
-    if def.target == Target::Upscaler
-        && s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
-        && taa.wanted.is_none()
-        && taa.running.is_none()
-        && taa.env.is_none()
-    {
-        taa.queued = Some(None);
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
-    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -899,7 +1032,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Controls profile",
             mouse::profile().label().to_owned(),
             "preset",
-            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
+            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
         ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
@@ -961,7 +1094,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to the Classic PC layout and default mouse settings.",
         ),
     }
 }
@@ -1135,14 +1268,19 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        if o == STYLE_ROW {
+        if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (label, value, when) = match o {
+                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
+                EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+            };
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
-                    span(LABEL_AT, larp_core::i18n::text("look.menu_style.label"), tone),
-                    span(VALUE_AT, larp_core::i18n::text("look.menu_style.classic"), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                    span(LABEL_AT, larp_core::i18n::text(label), tone),
+                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
                 ],
             ));
             continue;
@@ -1188,12 +1326,14 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
-    let mut about = match selected {
-        Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        None => Vec::new(),
+    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let mut about = match (selected, special_row) {
+        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
@@ -1252,4 +1392,153 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
+        let t0 = Instant::now();
+        let until = t0 + DIALOG_RELEASE;
+        // Enter still down: the wait starts over from now.
+        let later = t0 + DIALOG_RELEASE * 2;
+        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
+        // Nothing down but the time is not up (focus may not be back yet).
+        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+        // Up for the whole time: over.
+        assert_eq!(release_step(until, until, false), None);
+        // Bounded variant stops extending once SWALLOW_MAX elapses even if a key stays stuck.
+        assert_eq!(
+            release_step_bounded(t0, until, t0 + SWALLOW_MAX - Duration::from_millis(50), true),
+            Some(t0 + SWALLOW_MAX)
+        );
+        assert_eq!(release_step_bounded(t0, until, t0 + SWALLOW_MAX, true), None);
+    }
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
+        let t0 = Instant::now();
+        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
+        // Held immediately after close: blocks title and keeps swallow armed.
+        assert_eq!(post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)), (true, false));
+        assert!(sw.is_some());
+        // Released cleanly: unblocks title, clears swallow, no expiry warning.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)), (false, false));
+        assert!(sw.is_none());
+        // Subsequent polls with no swallow stay unblocked.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)), (false, false));
+
+        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
+        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
+        assert_eq!(post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX), (false, true));
+        assert!(stuck.is_none());
+    }
+
+    #[test]
+    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
+        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
+        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
+        assert!(sw.active(0, 0x8, &[], t1));
+        assert!(sw.active(0, 0, &[0x1B], t1));
+        // Once closing inputs are released, unrelated movement keys, other
+        // buttons, or analog stick drift (which does not set pad_buttons)
+        // must not keep input blocked (#1254).
+        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0x4, &[], t1));
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
+        assert!(sw.active(0, MENU, &[], t1));
+        // Once both buttons release, input resumes immediately.
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        let at_1s = t0 + Duration::from_secs(1);
+        // Holding View+Menu for ~1 s (or releasing Menu first while View is
+        // still held) must remain swallowed so View does not leak and open the
+        // world map right after closing F10.
+        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
+        assert!(sw.active(0, VIEW, &[], at_1s));
+        // Releasing the chord resumes title input immediately.
+        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
+        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
+        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
+        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+}
+
+#[cfg(test)]
+mod dialog_cap_tests {
+    use super::*;
+
+    fn install(menu: Menu) {
+        *super::super::state() = Some(super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        });
+    }
+
+    fn take_state() -> super::super::State {
+        let s = super::super::state().take().expect("the installed state");
+        super::super::set_menu_open(false);
+        s
+    }
+
+    /// The wait after the dialog ends at its cap while a key is still down:
+    /// that key was never released, so the polls after it must not read it as
+    /// a new press.
+    #[test]
+    fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
+            let mut menu = Menu::default();
+            let now = Instant::now();
+            let started = now - SWALLOW_MAX - Duration::from_millis(1);
+            menu.dialog_release = Some((started, now));
+            menu.held = action;
+            install(menu);
+            // Past the cap on the first poll, the key down through both.
+            input_with_state(action, 0, vks);
+            input_with_state(action, 0, vks);
+            let s = take_state();
+            assert_eq!(s.menu.held, action, "a held key was forgotten");
+            assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
+            assert!(s.menu.dialog_release.is_none());
+        }
+    }
 }

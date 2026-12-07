@@ -10,7 +10,8 @@
     // - CS_TemporalResolve2_Opaque_FrameStatistics: the lanes without work (s6 at 0x520) at the
     //   reads of the 8 x 8 cache (0x67c-0xb5c), and every lane but thread 0 at 0x1fc0.
     // - CS_GenerateShadowMasks_HairOnly: the read at 0x7ad8, which the wave-wide branches keep
-    //   under EXEC as a guard.
+    //   under EXEC as a guard; CS_GenerateShadowMasks / _Raytraced: the same read at 0x7aa8 /
+    //   0x7a18.
     // - CS_Tiling_Generate_Opaque: in the class loop the read of LDS[0] at 0x49c by the lanes
     //   that are not in it (their address register holds a gathered value's bits), and every
     //   lane but thread 0 at the read at 0x758 behind it.
@@ -20,6 +21,8 @@
     0xf0aa2b1e79275592, // CS_ScanMip3
     0x71883e40620a567a, // CS_TemporalResolve2_Opaque_FrameStatistics
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
+    0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
+    0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
@@ -28,6 +31,13 @@
     //   same mask, and a lane outside it holds a float's bits there: an NVIDIA card with its
     //   shader error reporting on stops the program at such a read ("Out-Of-Range Address").
     0x5b2ce592c3a5dd09, // CS_DensityShadowMapMips
+    // - CS_TV_Tiled and TV_Tiled_LocalLights: the read of the tile's max and min words (LDS[0]
+    //   and LDS[1], 0x4c4 / 0x4e4) by the lanes that `v_cmpx_eq_u32 exec, 0, v14` and the
+    //   `s_andn2_b64` after it (0x454-0x470 / 0x468-0x490) take out of EXEC: v22, the address
+    //   register, is set to 0 under that EXEC (0x4ac / 0x4d4), and a lane outside it still holds
+    //   a gathered texel's bits there (`image_gather4_lz v[20:23]`, 0xe8 / 0xf8).
+    0x5dc3b25986622949, // CS_TV_Tiled
+    0x6f225b641c5b0708, // TV_Tiled_LocalLights
     // The other programs that read LDS in a form with skips or early-outs left out and have no
     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
     // reached by the lanes the console kept from it), the places not listed one by one.
