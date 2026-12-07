@@ -21,18 +21,22 @@ set "LARP_PROMPTS=auto"
 set "LARP_TRAINER=1"
 set "LARP_LOG=info"
 set "LARP_RESOLUTION=720p"
+set "LARP_UPSCALER=fsr"
+set "LARP_UPSCALER_SCALE=balanced"
+set "LARP_FRAME_GENERATION=off"
+set "LARP_TEXTURE_DETAIL=2 levels down"
 set "LARP_PIPELINE_HOLD_PRIORITY=normal"
 set "LARP_ON_DEMAND_PIPELINES=1"
-set "LARP_PIPELINE_WAIT_MS=16"
+set "LARP_PIPELINE_WAIT_MS=8"
 set "LARP_PIPELINE_ASYNC_GRAPHICS=1"
 set "LARP_KEEP_DRAWN_PIPELINES=0"
-set "LARP_PRELOAD_THREADS=3"
-set "LARP_SUBRENDER_WORKERS=5"
+set "LARP_PRELOAD_THREADS=2"
+set "LARP_SUBRENDER_WORKERS=4"
 set "LARP_DSTORAGE_WORKERS=2"
 
 cd /d "%~dp0"
-echo Executando unlarp-ivybridge (modo leve sob demanda): %BUILD_EXE%
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-x --stream-budget 2000 -- -skipToIIS
+echo Executando unlarp-ivybridge (perfil GTX 1660 SUPER + i5-3570K): %BUILD_EXE%
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 1500 --card-budget 4600 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause

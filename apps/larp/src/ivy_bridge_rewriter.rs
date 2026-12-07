@@ -578,7 +578,6 @@ fn can_fuse_branch_or_call(ins: &Instruction) -> bool {
     match ins.flow_control() {
         FlowControl::Next => true,
         FlowControl::Return => matches!(ins.code(), Code::Retnq | Code::Retnq_imm16),
-        FlowControl::Call => matches!(ins.code(), Code::Call_rel32_64 | Code::Call_rm64),
         FlowControl::UnconditionalBranch => {
             matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
         }

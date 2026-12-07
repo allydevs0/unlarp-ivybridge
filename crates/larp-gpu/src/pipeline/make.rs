@@ -1146,7 +1146,11 @@ fn listed() {
                 return;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            let is_priority = p.computes() || drawn_before(p.key());
+            let is_priority = if on_demand {
+                p.computes() || (keep_drawn_pipelines_enabled() && drawn_before(p.key()))
+            } else {
+                p.computes() || drawn_before(p.key())
+            };
             if is_priority {
                 queue(&p);
                 queued += 1;
