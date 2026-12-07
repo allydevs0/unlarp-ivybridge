@@ -1063,6 +1063,23 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+fn parse_on_demand_pipelines(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Dynamic on-demand pipeline compilation (`LARP_ON_DEMAND_PIPELINES=1`):
+/// skips pre-queuing all ~60k pipelines and skips holding menu input, so only
+/// pipelines actually drawn or dispatched are compiled and cached to disk.
+fn on_demand_pipelines() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        !preload && parse_on_demand_pipelines(std::env::var("LARP_ON_DEMAND_PIPELINES").ok().as_deref())
+    })
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
@@ -1070,7 +1087,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if !on_demand_pipelines() {
+        queue(&p);
+    }
     p
 }
 
@@ -1086,6 +1105,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
+    if on_demand_pipelines() {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        tracing::info!("pipelines: on-demand mode active, skipping preload queue and menu input hold");
+        progress();
+        return;
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1862,6 +1887,17 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn on_demand_pipelines_switch_parses() {
+        assert!(!parse_on_demand_pipelines(None));
+        assert!(!parse_on_demand_pipelines(Some("0")));
+        assert!(!parse_on_demand_pipelines(Some("false")));
+        assert!(parse_on_demand_pipelines(Some("1")));
+        assert!(parse_on_demand_pipelines(Some(" true ")));
+        assert!(parse_on_demand_pipelines(Some("ON")));
+        assert!(parse_on_demand_pipelines(Some("yes")));
     }
 
     #[test]
