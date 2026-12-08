@@ -288,13 +288,10 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Try backward fusion with `insns[i - 1]`.
-            if can_translate(ins)
-                && i > 0
-                && !consumed[i - 1]
-                && !branch_targets.contains(&ins.ip())
-            {
+            if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
                 let prev_ins = &insns[i - 1];
-                if !prev_ins.is_invalid()
+                if !consumed[i - 1]
+                    && !prev_ins.is_invalid()
                     && prev_ins.next_ip() == ins.ip()
                     && can_fuse_backward_neighbor(prev_ins, cpu)
                     && prev_ins.len() + ins.len() >= 5
@@ -311,6 +308,64 @@ pub(crate) unsafe fn rewrite_sections(
                     });
                     i += 1;
                     continue;
+                }
+
+                // Extend the immediately preceding straight-line trampoline to include `ins`.
+                // Safe because `!branch_targets.contains(&ins.ip())` and the trampoline's
+                // fallthrough returns directly to `ins.ip()`.
+                if let Some(PlanItem::Trampoline {
+                    patch_len,
+                    return_va,
+                    insns: prev_insns,
+                    ..
+                }) = items.last_mut()
+                    && *return_va == ins.ip()
+                    && prev_insns
+                        .last()
+                        .is_some_and(|last| last.flow_control() == FlowControl::Next)
+                {
+                    consumed[i] = true;
+                    *patch_len += ins.len();
+                    *return_va = ins.next_ip();
+                    prev_insns.push(*ins);
+                    stats.fused_backward += 1;
+                    i += 1;
+                    continue;
+                }
+
+                // Absorb an immediately preceding `PlanItem::InPlace` (e.g. 4-byte `vpor` -> `vorps`)
+                // into a backward-fused trampoline so short instructions like 4-byte `vpcmpeqd`
+                // before a branch merge point don't fall back to `ud2_trap`.
+                if consumed[i - 1]
+                    && !prev_ins.is_invalid()
+                    && prev_ins.next_ip() == ins.ip()
+                    && prev_ins.len() + ins.len() >= 5
+                    && matches!(items.last(), Some(PlanItem::InPlace { va, .. }) if *va == prev_ins.ip())
+                {
+                    let absorbed = if let Some(rep) = try_in_place_avx1(prev_ins) {
+                        Some(vec![rep, *ins])
+                    } else if matches!(prev_ins.mnemonic(), Mnemonic::Clwb | Mnemonic::Monitorx) {
+                        Some(vec![*ins])
+                    } else if prev_ins.mnemonic() == Mnemonic::Mwaitx {
+                        Some(vec![Instruction::with(Code::Pause), *ins])
+                    } else {
+                        None
+                    };
+                    if let Some(fused_insns) = absorbed {
+                        items.pop();
+                        stats.in_place -= 1;
+                        consumed[i] = true;
+                        stats.trampolines += 1;
+                        stats.fused_backward += 1;
+                        items.push(PlanItem::Trampoline {
+                            patch_va: prev_ins.ip(),
+                            patch_len: prev_ins.len() + ins.len(),
+                            return_va: ins.next_ip(),
+                            insns: fused_insns,
+                        });
+                        i += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -3538,7 +3593,7 @@ mod tests {
             let data = std::fs::read(&path).expect("read image");
             let info = ImageInfo::parse(&data).expect("parse pe");
             let mut branch_targets: HashSet<u64> = HashSet::new();
-            let mut exec_insns: Vec<Vec<Instruction>> = Vec::new();
+            let mut exec_secs_data: Vec<(u64, &[u8], Vec<Instruction>)> = Vec::new();
             let fake_base: u64 = 0x1_4000_0000;
 
             for sec in &info.sections {
@@ -3550,7 +3605,9 @@ mod tests {
                 if end > data.len() {
                     continue;
                 }
-                let mut dec = Decoder::with_ip(64, &data[start..end], fake_base + sec.rva as u64, DecoderOptions::NONE);
+                let sec_va = fake_base + sec.rva as u64;
+                let sec_slice = &data[start..end];
+                let mut dec = Decoder::with_ip(64, sec_slice, sec_va, DecoderOptions::NONE);
                 let mut vec_i = Vec::with_capacity((end - start) / 4);
                 while dec.can_decode() {
                     let ins = dec.decode();
@@ -3562,7 +3619,7 @@ mod tests {
                     }
                     vec_i.push(ins);
                 }
-                exec_insns.push(vec_i);
+                exec_secs_data.push((sec_va, sec_slice, vec_i));
             }
 
             let mut total = 0usize;
@@ -3570,14 +3627,23 @@ mod tests {
             let mut trampolines = 0usize;
             let mut fused_fwd = 0usize;
             let mut fused_bwd = 0usize;
+            let mut short_islands = 0usize;
             let mut ud2 = 0usize;
             let mut unhandled: BTreeMap<String, usize> = BTreeMap::new();
             let mut ud2_kinds: BTreeMap<String, usize> = BTreeMap::new();
             let mut cur_slab_rip = fake_base + u64::from(info.size_of_image) + 0x10000;
             let mut slab_bytes = 0usize;
 
-            for insns in &exec_insns {
+            enum TestItem {
+                InPlace { va: u64 },
+                Trampoline { return_va: u64, insns: Vec<Instruction> },
+                ShortIsland { ins: Instruction, return_va: u64 },
+            }
+
+            for (sec_va, sec_slice, insns) in &exec_secs_data {
                 let mut consumed = vec![false; insns.len()];
+                let mut claimed_caves: HashSet<u64> = HashSet::new();
+                let mut items: Vec<TestItem> = Vec::new();
                 let mut i = 0;
                 while i < insns.len() {
                     let ins = &insns[i];
@@ -3592,6 +3658,7 @@ mod tests {
                     ) {
                         consumed[i] = true;
                         in_place += 1;
+                        items.push(TestItem::InPlace { va: ins.ip() });
                         i += 1;
                         continue;
                     }
@@ -3603,12 +3670,21 @@ mod tests {
                         assert!(!check.is_invalid() && !is_unsupported(&check, &IVY_CPU), "bad in_place {:?} -> {:?}", ins.mnemonic(), check.mnemonic());
                         consumed[i] = true;
                         in_place += 1;
+                        items.push(TestItem::InPlace { va: ins.ip() });
                         i += 1;
                         continue;
                     }
-                    let (pair, return_va, used_next, used_prev) = if ins.len() >= 5 && can_translate(ins) {
-                        (vec![*ins], ins.next_ip(), false, false)
-                    } else if can_translate(ins)
+                    if ins.len() >= 5 && can_translate(ins) {
+                        consumed[i] = true;
+                        trampolines += 1;
+                        items.push(TestItem::Trampoline {
+                            return_va: ins.next_ip(),
+                            insns: vec![*ins],
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    if can_translate(ins)
                         && let Some(next_ins) = insns.get(i + 1)
                         && !consumed[i + 1]
                         && !next_ins.is_invalid()
@@ -3623,34 +3699,121 @@ mod tests {
                         } else {
                             *next_ins
                         };
-                        (vec![*ins, p2], next_ins.next_ip(), true, false)
-                    } else if can_translate(ins)
-                        && i > 0
-                        && !consumed[i - 1]
-                        && !branch_targets.contains(&ins.ip())
-                        && !insns[i - 1].is_invalid()
-                        && insns[i - 1].next_ip() == ins.ip()
-                        && can_fuse_backward_neighbor(&insns[i - 1], &IVY_CPU)
-                        && insns[i - 1].len() + ins.len() >= 5
-                    {
-                        (vec![insns[i - 1], *ins], ins.next_ip(), false, true)
-                    } else {
-                        if !can_translate(ins) {
-                            *unhandled.entry(format!("{:?}", ins.mnemonic())).or_default() += 1;
-                        }
-                        *ud2_kinds.entry(format!("{:?}", ins.mnemonic())).or_default() += 1;
                         consumed[i] = true;
-                        ud2 += 1;
+                        consumed[i + 1] = true;
+                        trampolines += 1;
+                        fused_fwd += 1;
+                        items.push(TestItem::Trampoline {
+                            return_va: next_ins.next_ip(),
+                            insns: vec![*ins, p2],
+                        });
+                        i += 2;
+                        continue;
+                    }
+                    if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
+                        let prev_ins = &insns[i - 1];
+                        if !consumed[i - 1]
+                            && !prev_ins.is_invalid()
+                            && prev_ins.next_ip() == ins.ip()
+                            && can_fuse_backward_neighbor(prev_ins, &IVY_CPU)
+                            && prev_ins.len() + ins.len() >= 5
+                        {
+                            consumed[i - 1] = true;
+                            consumed[i] = true;
+                            trampolines += 1;
+                            fused_bwd += 1;
+                            items.push(TestItem::Trampoline {
+                                return_va: ins.next_ip(),
+                                insns: vec![*prev_ins, *ins],
+                            });
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(TestItem::Trampoline {
+                            return_va,
+                            insns: prev_insns,
+                        }) = items.last_mut()
+                            && *return_va == ins.ip()
+                            && prev_insns
+                                .last()
+                                .is_some_and(|last| last.flow_control() == FlowControl::Next)
+                        {
+                            consumed[i] = true;
+                            *return_va = ins.next_ip();
+                            prev_insns.push(*ins);
+                            fused_bwd += 1;
+                            i += 1;
+                            continue;
+                        }
+                        if consumed[i - 1]
+                            && !prev_ins.is_invalid()
+                            && prev_ins.next_ip() == ins.ip()
+                            && prev_ins.len() + ins.len() >= 5
+                            && matches!(items.last(), Some(TestItem::InPlace { va }) if *va == prev_ins.ip())
+                        {
+                            let absorbed = if let Some(rep) = try_in_place_avx1(prev_ins) {
+                                Some(vec![rep, *ins])
+                            } else if matches!(prev_ins.mnemonic(), Mnemonic::Clwb | Mnemonic::Monitorx) {
+                                Some(vec![*ins])
+                            } else if prev_ins.mnemonic() == Mnemonic::Mwaitx {
+                                Some(vec![Instruction::with(Code::Pause), *ins])
+                            } else {
+                                None
+                            };
+                            if let Some(fused_insns) = absorbed {
+                                items.pop();
+                                in_place -= 1;
+                                consumed[i] = true;
+                                trampolines += 1;
+                                fused_bwd += 1;
+                                items.push(TestItem::Trampoline {
+                                    return_va: ins.next_ip(),
+                                    insns: fused_insns,
+                                });
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if can_translate(ins)
+                        && ins.len() >= 2
+                        && find_cc_cave(*sec_va, sec_slice, ins.ip(), &branch_targets, &mut claimed_caves).is_some()
+                    {
+                        consumed[i] = true;
+                        trampolines += 1;
+                        short_islands += 1;
+                        items.push(TestItem::ShortIsland {
+                            ins: *ins,
+                            return_va: ins.next_ip(),
+                        });
                         i += 1;
                         continue;
-                    };
-
+                    }
+                    if !can_translate(ins) {
+                        *unhandled.entry(format!("{:?}", ins.mnemonic())).or_default() += 1;
+                    }
+                    *ud2_kinds.entry(format!("{:?}", ins.mnemonic())).or_default() += 1;
+                    println!(
+                        "  [ud2] {name} rva={:#x} len={} {:?} (prev={:?} bt_self={} next={:?} bt_next={})",
+                        ins.ip() - fake_base,
+                        ins.len(),
+                        ins.mnemonic(),
+                        i.checked_sub(1).and_then(|j| insns.get(j)).map(|x| (x.mnemonic(), x.len(), consumed[i - 1])),
+                        branch_targets.contains(&ins.ip()),
+                        insns.get(i + 1).map(|x| (x.mnemonic(), x.len(), x.flow_control())),
+                        insns.get(i + 1).is_some_and(|x| branch_targets.contains(&x.ip())),
+                    );
                     consumed[i] = true;
-                    if used_next { consumed[i + 1] = true; fused_fwd += 1; i += 2; }
-                    else if used_prev { consumed[i - 1] = true; fused_bwd += 1; i += 1; }
-                    else { i += 1; }
-                    trampolines += 1;
+                    ud2 += 1;
+                    i += 1;
+                }
 
+                for item in items {
+                    let (pair, return_va) = match item {
+                        TestItem::InPlace { .. } => continue,
+                        TestItem::Trampoline { return_va, insns } => (insns, return_va),
+                        TestItem::ShortIsland { ins, return_va } => (vec![ins], return_va),
+                    };
                     let start_rip = cur_slab_rip;
                     let mut buf = Vec::with_capacity(96);
                     let mut cur = start_rip;
@@ -3681,8 +3844,8 @@ mod tests {
                     let mut redec = Decoder::with_ip(64, &buf, start_rip, DecoderOptions::NONE);
                     while redec.can_decode() {
                         let c = redec.decode();
-                        assert!(!c.is_invalid(), "invalid emitted insn from {:?} at {:#x}", ins.mnemonic(), ins.ip());
-                        assert!(!is_unsupported(&c, &IVY_CPU), "emitted unsupported {:?} when translating {:?}", c.mnemonic(), ins.mnemonic());
+                        assert!(!c.is_invalid(), "invalid emitted insn in trampoline");
+                        assert!(!is_unsupported(&c, &IVY_CPU), "emitted unsupported {:?}", c.mnemonic());
                     }
                     slab_bytes += buf.len();
                     cur_slab_rip += buf.len() as u64;
@@ -3690,7 +3853,7 @@ mod tests {
             }
 
             println!(
-                "{name}: total={total} in_place={in_place} tramp={trampolines} (fwd={fused_fwd}, bwd={fused_bwd}) ud2={ud2} ({ud2_kinds:?}) unhandled={unhandled:?} slab={} KiB in {} ms",
+                "{name}: total={total} in_place={in_place} tramp={trampolines} (fwd={fused_fwd}, bwd={fused_bwd}, islands={short_islands}) ud2={ud2} ({ud2_kinds:?}) unhandled={unhandled:?} slab={} KiB in {} ms",
                 slab_bytes >> 10,
                 started.elapsed().as_millis()
             );

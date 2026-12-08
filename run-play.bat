@@ -35,7 +35,7 @@ set "LARP_DSTORAGE_WORKERS=4"
 
 cd /d "%~dp0"
 echo Executando unlarp-ivybridge (perfil GTX 1660 SUPER + i5-3570K): %BUILD_EXE%
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 1500 --card-budget 4600 -- -skipToIIS
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 3000 --card-budget 4600 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause
