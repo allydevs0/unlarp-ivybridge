@@ -80,7 +80,7 @@ $title = Join-Path $gameDir 'game_scarlett_master.exe'
 if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd again" }
 
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = '3000'; card_budget = 'default' }
+$opt = @{ frame_rate = '60'; stream_budget = '2200'; card_budget = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -143,7 +143,7 @@ exit $p.ExitCode
 @'
 ; What series-x.cmd and series-s.cmd start the game with: read at each launch.
 frame_rate = 60
-stream_budget = 3000
+stream_budget = 2200
 card_budget = default
 '@ | Set-Content "$OutDir\options.ini" -Encoding ASCII
 
@@ -197,7 +197,7 @@ set "LARP_DSTORAGE_WORKERS=4"
 
 cd /d "%PKG_DIR%"
 echo Executando unlarp-ivybridge (perfil GTX 1660 SUPER / Series S + 720p): %BUILD_EXE%
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 3000 --card-budget 4600 -- -skipToIIS
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 2200 --card-budget 4600 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause
@@ -249,7 +249,7 @@ set "LARP_KEEP_DRAWN_PIPELINES=0"
 
 cd /d "%PKG_DIR%"
 echo Executando unlarp-ivybridge (modo diagnostico): %BUILD_EXE%
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 3000 --card-budget 4600 -- -skipToIIS
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 2200 --card-budget 4600 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause
@@ -293,7 +293,7 @@ set "LARP_LOG=info"
 
 cd /d "%PKG_DIR%"
 echo Pre-compilando pipelines para cache em disco (LARP_PRELOAD=1)...
-"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 3000 -- -skipToIIS
+"%BUILD_EXE%" run "%GAME_EXE%" --execute --console series-s --stream-budget 2200 -- -skipToIIS
 echo.
 echo Saiu com codigo %ERRORLEVEL%
 pause
