@@ -237,16 +237,29 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Can we emit a standalone 5-byte `jmp rel32` right at `ins.ip()`?
+            // Coalesce consecutive unsupported instructions in the same straight-line
+            // basic block (bridging up to 3 ordinary non-branching instructions between
+            // them) to slash taken branches, BTB pressure, and I-cache hops on Ivy Bridge.
             if ins.len() >= 5 && can_translate(ins) {
                 consumed[i] = true;
+                let mut chain = vec![*ins];
+                let end_idx = coalesce_trampoline_tail(
+                    insns,
+                    i,
+                    &mut consumed,
+                    &branch_targets,
+                    cpu,
+                    &mut chain,
+                    &mut stats.total_unsup,
+                );
                 stats.trampolines += 1;
                 items.push(PlanItem::Trampoline {
                     patch_va: ins.ip(),
-                    patch_len: ins.len(),
-                    return_va: ins.next_ip(),
-                    insns: vec![*ins],
+                    patch_len: (insns[end_idx].next_ip() - ins.ip()) as usize,
+                    return_va: insns[end_idx].next_ip(),
+                    insns: chain,
                 });
-                i += 1;
+                i = end_idx + 1;
                 continue;
             }
 
@@ -275,15 +288,28 @@ pub(crate) unsafe fn rewrite_sections(
                 }
                 consumed[i] = true;
                 consumed[i + 1] = true;
+                let end_idx = if next_ins.flow_control() == FlowControl::Next {
+                    coalesce_trampoline_tail(
+                        insns,
+                        i + 1,
+                        &mut consumed,
+                        &branch_targets,
+                        cpu,
+                        &mut pair,
+                        &mut stats.total_unsup,
+                    )
+                } else {
+                    i + 1
+                };
                 stats.trampolines += 1;
                 stats.fused_forward += 1;
                 items.push(PlanItem::Trampoline {
                     patch_va: ins.ip(),
-                    patch_len: ins.len() + next_ins.len(),
-                    return_va: next_ins.next_ip(),
+                    patch_len: (insns[end_idx].next_ip() - ins.ip()) as usize,
+                    return_va: insns[end_idx].next_ip(),
                     insns: pair,
                 });
-                i += 2;
+                i = end_idx + 1;
                 continue;
             }
 
@@ -784,6 +810,103 @@ fn can_fuse_neighbor(ins: &Instruction, cpu: &CpuSupport) -> bool {
     } else {
         can_fuse_branch_or_call(ins)
     }
+}
+
+fn can_bridge_regular(ins: &Instruction, cpu: &CpuSupport) -> bool {
+    !ins.is_invalid()
+        && ins.flow_control() == FlowControl::Next
+        && !ins.is_vsib()
+        && !is_unsupported(ins, cpu)
+        && !matches!(
+            ins.mnemonic(),
+            Mnemonic::Int3
+                | Mnemonic::Ud2
+                | Mnemonic::Extrq
+                | Mnemonic::Insertq
+                | Mnemonic::Rdpid
+                | Mnemonic::Rdpru
+                | Mnemonic::Clwb
+                | Mnemonic::Clzero
+                | Mnemonic::Monitorx
+                | Mnemonic::Mwaitx
+                | Mnemonic::Cpuid
+                | Mnemonic::Rdtsc
+                | Mnemonic::Rdtscp
+                | Mnemonic::Syscall
+                | Mnemonic::Xgetbv
+        )
+}
+
+/// Extends an already-open straight-line trampoline across subsequent
+/// unsupported instructions in the same basic block, bridging up to
+/// `MAX_BRIDGE` ordinary `FlowControl::Next` instructions between them.
+/// Returns the last instruction index included in the chain.
+fn coalesce_trampoline_tail(
+    insns: &[Instruction],
+    start_end_idx: usize,
+    consumed: &mut [bool],
+    branch_targets: &HashSet<u64>,
+    cpu: &CpuSupport,
+    chain: &mut Vec<Instruction>,
+    total_unsup: &mut usize,
+) -> usize {
+    const MAX_BRIDGE: usize = 3;
+    const MAX_CHAIN_INSNS: usize = 24;
+
+    let mut end_idx = start_end_idx;
+    let mut pending: Vec<(usize, Instruction, bool)> = Vec::with_capacity(MAX_BRIDGE);
+
+    let mut j = end_idx + 1;
+    while j < insns.len() && chain.len() + pending.len() < MAX_CHAIN_INSNS {
+        let cand = &insns[j];
+        if consumed[j]
+            || cand.is_invalid()
+            || cand.ip() != insns[j - 1].next_ip()
+            || branch_targets.contains(&cand.ip())
+            || cand.flow_control() != FlowControl::Next
+            || cand.is_vsib()
+        {
+            break;
+        }
+        if is_unsupported(cand, cpu) {
+            if matches!(
+                cand.mnemonic(),
+                Mnemonic::Clwb | Mnemonic::Monitorx | Mnemonic::Mwaitx
+            ) {
+                break;
+            }
+            if let Some(rep) = try_in_place_avx1(cand) {
+                if pending.len() >= MAX_BRIDGE {
+                    break;
+                }
+                pending.push((j, rep, true));
+            } else if can_translate(cand) {
+                for (pidx, pins, p_unsup) in pending.drain(..) {
+                    consumed[pidx] = true;
+                    if p_unsup {
+                        *total_unsup += 1;
+                    }
+                    chain.push(pins);
+                }
+                consumed[j] = true;
+                *total_unsup += 1;
+                chain.push(*cand);
+                end_idx = j;
+            } else {
+                break;
+            }
+        } else if can_bridge_regular(cand, cpu) {
+            if pending.len() >= MAX_BRIDGE {
+                break;
+            }
+            pending.push((j, *cand, false));
+        } else {
+            break;
+        }
+        j += 1;
+    }
+
+    end_idx
 }
 
 fn can_fuse_backward_neighbor(ins: &Instruction, cpu: &CpuSupport) -> bool {
@@ -3676,12 +3799,22 @@ mod tests {
                     }
                     if ins.len() >= 5 && can_translate(ins) {
                         consumed[i] = true;
+                        let mut chain = vec![*ins];
+                        let end_idx = coalesce_trampoline_tail(
+                            insns,
+                            i,
+                            &mut consumed,
+                            &branch_targets,
+                            &IVY_CPU,
+                            &mut chain,
+                            &mut total,
+                        );
                         trampolines += 1;
                         items.push(TestItem::Trampoline {
-                            return_va: ins.next_ip(),
-                            insns: vec![*ins],
+                            return_va: insns[end_idx].next_ip(),
+                            insns: chain,
                         });
-                        i += 1;
+                        i = end_idx + 1;
                         continue;
                     }
                     if can_translate(ins)
@@ -3701,13 +3834,27 @@ mod tests {
                         };
                         consumed[i] = true;
                         consumed[i + 1] = true;
+                        let mut pair = vec![*ins, p2];
+                        let end_idx = if next_ins.flow_control() == FlowControl::Next {
+                            coalesce_trampoline_tail(
+                                insns,
+                                i + 1,
+                                &mut consumed,
+                                &branch_targets,
+                                &IVY_CPU,
+                                &mut pair,
+                                &mut total,
+                            )
+                        } else {
+                            i + 1
+                        };
                         trampolines += 1;
                         fused_fwd += 1;
                         items.push(TestItem::Trampoline {
-                            return_va: next_ins.next_ip(),
-                            insns: vec![*ins, p2],
+                            return_va: insns[end_idx].next_ip(),
+                            insns: pair,
                         });
-                        i += 2;
+                        i = end_idx + 1;
                         continue;
                     }
                     if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
