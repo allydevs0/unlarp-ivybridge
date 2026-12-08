@@ -43,6 +43,7 @@ fn detect_cpu_features() -> CpuSupport {
             movbe: (leaf1.ecx & (1 << 22)) != 0,
             clwb: (leaf7.ebx & (1 << 24)) != 0,
             clzero: (ext8.ebx & 1) != 0,
+            monitorx: (ext1.ecx & (1 << 29)) != 0,
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -56,6 +57,7 @@ fn detect_cpu_features() -> CpuSupport {
             movbe: true,
             clwb: true,
             clzero: true,
+            monitorx: true,
         }
     }
 }
@@ -73,6 +75,7 @@ pub fn host_support() -> CpuSupport {
             movbe = cpu.movbe,
             clwb = cpu.clwb,
             clzero = cpu.clzero,
+            monitorx = cpu.monitorx,
             "host CPU instruction support"
         );
         cpu

@@ -25,6 +25,7 @@ pub struct CpuSupport {
     pub movbe: bool,
     pub clwb: bool,
     pub clzero: bool,
+    pub monitorx: bool,
 }
 
 impl CpuSupport {
@@ -37,6 +38,7 @@ impl CpuSupport {
             && self.movbe
             && self.clwb
             && self.clzero
+            && self.monitorx
     }
 }
 
@@ -65,6 +67,9 @@ pub fn is_unsupported(ins: &Instruction, cpu: &CpuSupport) -> bool {
         return true;
     }
     if !cpu.clzero && ins.mnemonic() == Mnemonic::Clzero {
+        return true;
+    }
+    if !cpu.monitorx && matches!(ins.mnemonic(), Mnemonic::Monitorx | Mnemonic::Mwaitx) {
         return true;
     }
     ins.cpuid_features().iter().any(|&f| match f {
@@ -197,13 +202,21 @@ pub(crate) unsafe fn rewrite_sections(
             }
             stats.total_unsup += 1;
 
-            // `clwb` is a persistent-memory cache-line write-back hint: pure NOP on PC.
-            if ins.mnemonic() == Mnemonic::Clwb {
+            // `clwb` / `monitorx` / `mwaitx` are pure hints on PC: NOP / PAUSE in-place
+            // (eliminates hundreds of thousands of spin-wait VEH exceptions per minute).
+            if matches!(
+                ins.mnemonic(),
+                Mnemonic::Clwb | Mnemonic::Monitorx | Mnemonic::Mwaitx
+            ) {
                 consumed[i] = true;
                 stats.in_place += 1;
+                let mut bytes = vec![0x90u8; ins.len()];
+                if ins.mnemonic() == Mnemonic::Mwaitx && bytes.len() >= 2 {
+                    bytes[0] = 0xF3; // `pause` (`F3 90`) + trailing `nop`s
+                }
                 items.push(PlanItem::InPlace {
                     va: ins.ip(),
-                    bytes: vec![0x90u8; ins.len()],
+                    bytes,
                 });
                 i += 1;
                 continue;
@@ -2930,6 +2943,7 @@ mod tests {
         movbe: false,
         clwb: false,
         clzero: false,
+        monitorx: false,
     };
 
     #[test]
@@ -3572,7 +3586,10 @@ mod tests {
                         continue;
                     }
                     total += 1;
-                    if ins.mnemonic() == Mnemonic::Clwb {
+                    if matches!(
+                        ins.mnemonic(),
+                        Mnemonic::Clwb | Mnemonic::Monitorx | Mnemonic::Mwaitx
+                    ) {
                         consumed[i] = true;
                         in_place += 1;
                         i += 1;
